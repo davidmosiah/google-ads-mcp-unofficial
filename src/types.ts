@@ -1,3 +1,5 @@
+import type { TokenStorageMode } from "./services/security.js";
+
 export type ResponseFormat = "markdown" | "json";
 export type PrivacyMode = "summary" | "structured" | "raw";
 
@@ -17,6 +19,8 @@ export interface GoogleAdsConfig {
   loginCustomerId?: string;
   scopes: string[];
   tokenPath: string;
+  tokenStorageMode?: TokenStorageMode;
+  tokenEncryptionKey?: string;
   privacyMode: PrivacyMode;
   allowMutations: boolean;
   cacheEnabled: boolean;

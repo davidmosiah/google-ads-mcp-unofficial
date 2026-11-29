@@ -42,7 +42,6 @@ import {
 } from "../schemas/common.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { GOOGLE_ADS_API_BASE_URL } from "../constants.js";
 import { buildAgentManifest, formatAgentManifestMarkdown } from "../services/agent-manifest.js";
 import { buildPrivacyAudit } from "../services/audit.js";
 import { DEFAULT_CACHE_TTL_SECONDS, disabledCacheStatus, GoogleAdsCache, type CacheClearResult, type CacheStatus } from "../services/cache.js";
@@ -55,6 +54,7 @@ import { GoogleAdsClient } from "../services/google-ads-client.js";
 import { bulletList, formatCollection, makeError, makeResponse, microsToUnit } from "../services/format.js";
 import { applyPrivacy, resolvePrivacyMode } from "../services/privacy.js";
 import { redactCustomerId } from "../services/redaction.js";
+import { resolveSafeLocalPath, validateNumericId, validateOAuthScopes } from "../services/security.js";
 import {
   buildProfileSummary,
   getOnboardingFlow,
@@ -350,11 +350,12 @@ export function registerGoogleAdsTools(server: McpServer): void {
     async (params) => {
       try {
         const config = getConfig();
-        const url = new GoogleAdsClient(config).authUrl(params.state, params.scopes);
+        const scopes = validateOAuthScopes(params.scopes?.length ? params.scopes : config.scopes);
+        const url = new GoogleAdsClient(config).authUrl(params.state, scopes);
         const output = {
           auth_url: url,
           redirect_uri: config.redirectUri,
-          scopes: params.scopes?.length ? params.scopes : config.scopes,
+          scopes,
           next_step: "Open auth_url, approve access, then pass the returned code or full redirect URL to google_ads_exchange_code."
         };
         return makeResponse(output, params.response_format, bulletList("Google OAuth URL", output));
@@ -368,7 +369,7 @@ export function registerGoogleAdsTools(server: McpServer): void {
     "google_ads_exchange_code",
     {
       title: "Exchange Google OAuth Code",
-      description: "Exchange a Google OAuth authorization code for local tokens. Tokens stored at ~/.google-ads-mcp/tokens.json with 0600 perms; never returned in the response.",
+      description: "Exchange a Google OAuth authorization code for local tokens. Tokens are encrypted at rest (AES-256-GCM, 0600 perms) or kept in memory when configured; never returned in the response.",
       inputSchema: ExchangeCodeInputSchema.shape,
       outputSchema: ExchangeCodeOutputSchema.shape,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
@@ -378,7 +379,7 @@ export function registerGoogleAdsTools(server: McpServer): void {
         const result = await client().exchangeCode(params.code);
         const output = {
           ...result,
-          note: "Token values were stored locally with 0600 permissions and intentionally omitted from this response."
+          note: "Token values were stored encrypted at rest (0600 permissions) or in memory and intentionally omitted from this response."
         };
         return makeResponse(output, params.response_format, bulletList("Google OAuth Exchange", output));
       } catch (error) {
@@ -421,15 +422,7 @@ export function registerGoogleAdsTools(server: McpServer): void {
       try {
         const config = getConfig();
         const c = new GoogleAdsClient(config);
-        // ListAccessibleCustomers — a special endpoint that doesn't need a customer in the URL.
-        const token = await (async () => {
-          // Cheap inline auth: just hit the endpoint with default auth headers
-          // We use the GAQL search path on the login_customer_id (or any reachable customer) as a fallback.
-          return null;
-        })();
-        void token;
-        const listUrl = `${GOOGLE_ADS_API_BASE_URL}/customers:listAccessibleCustomers`;
-        const res = await fetchListAccounts(c, listUrl);
+        const res = await c.listAccessibleCustomers();
         const resourceNames: string[] = Array.isArray(res?.resourceNames) ? res.resourceNames as string[] : [];
         const records = resourceNames.map((r) => {
           const customerId = r.split("/").pop() ?? "";
@@ -478,7 +471,8 @@ export function registerGoogleAdsTools(server: McpServer): void {
         const privacyMode = resolvePrivacyMode(config, params.privacy_mode);
         const cid = sanitizeCustomerId(params.customer_id);
         if (!cid) throw new Error("Invalid customer_id");
-        const query = `SELECT campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type, campaign.bidding_strategy_type, campaign_budget.id, campaign_budget.amount_micros, campaign_budget.delivery_method FROM campaign WHERE campaign.id = ${Number(params.campaign_id)} LIMIT 1`;
+        const campaignId = validateNumericId(params.campaign_id, "campaign_id");
+        const query = `SELECT campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type, campaign.bidding_strategy_type, campaign_budget.id, campaign_budget.amount_micros, campaign_budget.delivery_method FROM campaign WHERE campaign.id = ${campaignId} LIMIT 1`;
         const res = await new GoogleAdsClient(config).search({ customerId: cid, query });
         const row = res.results?.[0];
         if (!row) {
@@ -500,7 +494,7 @@ export function registerGoogleAdsTools(server: McpServer): void {
     buildQuery: (p) => {
       const conds: string[] = [];
       if (p.status !== "ALL") conds.push(`ad_group.status = '${p.status}'`);
-      if (p.campaign_id) conds.push(`campaign.id = ${Number(p.campaign_id)}`);
+      if (p.campaign_id) conds.push(`campaign.id = ${validateNumericId(String(p.campaign_id), "campaign_id")}`);
       const where = conds.length ? ` WHERE ${conds.join(" AND ")}` : "";
       return {
         query: `SELECT ad_group.id, ad_group.name, ad_group.status, ad_group.type, ad_group.cpc_bid_micros, campaign.id, campaign.name FROM ad_group${where} ORDER BY ad_group.id LIMIT ${p.page_size}`
@@ -516,8 +510,8 @@ export function registerGoogleAdsTools(server: McpServer): void {
     buildQuery: (p) => {
       const conds: string[] = ["ad_group_criterion.type = 'KEYWORD'"];
       if (p.status !== "ALL") conds.push(`ad_group_criterion.status = '${p.status}'`);
-      if (p.campaign_id) conds.push(`campaign.id = ${Number(p.campaign_id)}`);
-      if (p.ad_group_id) conds.push(`ad_group.id = ${Number(p.ad_group_id)}`);
+      if (p.campaign_id) conds.push(`campaign.id = ${validateNumericId(String(p.campaign_id), "campaign_id")}`);
+      if (p.ad_group_id) conds.push(`ad_group.id = ${validateNumericId(String(p.ad_group_id), "ad_group_id")}`);
       return {
         query: `SELECT ad_group_criterion.criterion_id, ad_group_criterion.keyword.text, ad_group_criterion.keyword.match_type, ad_group_criterion.status, ad_group_criterion.cpc_bid_micros, ad_group.id, ad_group.name, campaign.id, campaign.name FROM keyword_view WHERE ${conds.join(" AND ")} ORDER BY ad_group_criterion.criterion_id LIMIT ${p.page_size}`
       };
@@ -590,7 +584,7 @@ export function registerGoogleAdsTools(server: McpServer): void {
         const privacyMode = resolvePrivacyMode(config, params.privacy_mode);
         const cid = sanitizeCustomerId(params.customer_id);
         if (!cid) throw new Error("Invalid customer_id");
-        const filter = params.campaign_id ? ` AND campaign.id = ${Number(params.campaign_id)}` : "";
+        const filter = params.campaign_id ? ` AND campaign.id = ${validateNumericId(params.campaign_id, "campaign_id")}` : "";
         const query = `SELECT campaign.id, campaign.name, campaign.status, metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.ctr, metrics.average_cpc, metrics.conversions FROM campaign WHERE segments.date DURING ${params.date_range}${filter} ORDER BY metrics.cost_micros DESC LIMIT 100`;
         const res = await new GoogleAdsClient(config).search({ customerId: cid, query });
         const records = (res.results ?? []).map((r) => applyPrivacy(r, privacyMode));
@@ -625,8 +619,8 @@ export function registerGoogleAdsTools(server: McpServer): void {
         const cid = sanitizeCustomerId(params.customer_id);
         if (!cid) throw new Error("Invalid customer_id");
         const conds: string[] = [`segments.date DURING ${params.date_range}`];
-        if (params.campaign_id) conds.push(`campaign.id = ${Number(params.campaign_id)}`);
-        if (params.ad_group_id) conds.push(`ad_group.id = ${Number(params.ad_group_id)}`);
+        if (params.campaign_id) conds.push(`campaign.id = ${validateNumericId(params.campaign_id, "campaign_id")}`);
+        if (params.ad_group_id) conds.push(`ad_group.id = ${validateNumericId(params.ad_group_id, "ad_group_id")}`);
         if (params.min_clicks > 0) conds.push(`metrics.clicks >= ${params.min_clicks}`);
         const query = `SELECT ad_group_criterion.criterion_id, ad_group_criterion.keyword.text, ad_group_criterion.keyword.match_type, ad_group.id, ad_group.name, campaign.id, campaign.name, metrics.clicks, metrics.cost_micros, metrics.impressions, metrics.ctr, metrics.average_cpc, metrics.conversions, metrics.conversions_value FROM keyword_view WHERE ${conds.join(" AND ")} ORDER BY metrics.cost_micros DESC LIMIT 200`;
         const res = await new GoogleAdsClient(config).search({ customerId: cid, query });
@@ -733,7 +727,7 @@ export function registerGoogleAdsTools(server: McpServer): void {
           `metrics.clicks >= ${params.min_clicks}`,
           `metrics.cost_micros >= ${params.min_cost_micros}`
         ];
-        if (params.campaign_id) conds.push(`campaign.id = ${Number(params.campaign_id)}`);
+        if (params.campaign_id) conds.push(`campaign.id = ${validateNumericId(params.campaign_id, "campaign_id")}`);
         if (params.zero_conversions_only) conds.push("metrics.conversions = 0");
         const query = `SELECT ad_group_criterion.criterion_id, ad_group_criterion.keyword.text, ad_group_criterion.keyword.match_type, ad_group.id, ad_group.name, campaign.id, campaign.name, metrics.clicks, metrics.cost_micros, metrics.average_cpc, metrics.conversions FROM keyword_view WHERE ${conds.join(" AND ")} ORDER BY metrics.cost_micros DESC LIMIT 100`;
         const res = await new GoogleAdsClient(config).search({ customerId: cid, query });
@@ -845,7 +839,9 @@ export function registerGoogleAdsTools(server: McpServer): void {
         requireExplicitIntent(params.explicit_user_intent, "pause this keyword");
         const cid = sanitizeCustomerId(params.customer_id);
         if (!cid) throw new Error("Invalid customer_id");
-        const resourceName = `customers/${cid}/adGroupCriteria/${params.ad_group_id}~${params.criterion_id}`;
+        const adGroupId = validateNumericId(params.ad_group_id, "ad_group_id");
+        const criterionId = validateNumericId(params.criterion_id, "criterion_id");
+        const resourceName = `customers/${cid}/adGroupCriteria/${adGroupId}~${criterionId}`;
         const body = {
           operations: [{
             updateMask: "status",
@@ -876,7 +872,9 @@ export function registerGoogleAdsTools(server: McpServer): void {
         requireExplicitIntent(params.explicit_user_intent, "resume this keyword");
         const cid = sanitizeCustomerId(params.customer_id);
         if (!cid) throw new Error("Invalid customer_id");
-        const resourceName = `customers/${cid}/adGroupCriteria/${params.ad_group_id}~${params.criterion_id}`;
+        const adGroupId = validateNumericId(params.ad_group_id, "ad_group_id");
+        const criterionId = validateNumericId(params.criterion_id, "criterion_id");
+        const resourceName = `customers/${cid}/adGroupCriteria/${adGroupId}~${criterionId}`;
         const body = {
           operations: [{
             updateMask: "status",
@@ -907,7 +905,9 @@ export function registerGoogleAdsTools(server: McpServer): void {
         requireExplicitIntent(params.explicit_user_intent, `set this keyword's CPC bid to ${params.cpc_bid_micros} micros (${microsToUnit(params.cpc_bid_micros)} units)`);
         const cid = sanitizeCustomerId(params.customer_id);
         if (!cid) throw new Error("Invalid customer_id");
-        const resourceName = `customers/${cid}/adGroupCriteria/${params.ad_group_id}~${params.criterion_id}`;
+        const adGroupId = validateNumericId(params.ad_group_id, "ad_group_id");
+        const criterionId = validateNumericId(params.criterion_id, "criterion_id");
+        const resourceName = `customers/${cid}/adGroupCriteria/${adGroupId}~${criterionId}`;
         const body = {
           operations: [{
             updateMask: "cpcBidMicros",
@@ -938,7 +938,8 @@ export function registerGoogleAdsTools(server: McpServer): void {
         requireExplicitIntent(params.explicit_user_intent, `set the daily budget to ${microsToUnit(params.amount_micros)} units`);
         const cid = sanitizeCustomerId(params.customer_id);
         if (!cid) throw new Error("Invalid customer_id");
-        const resourceName = `customers/${cid}/campaignBudgets/${params.campaign_budget_id}`;
+        const budgetId = validateNumericId(params.campaign_budget_id, "campaign_budget_id");
+        const resourceName = `customers/${cid}/campaignBudgets/${budgetId}`;
         const body = {
           operations: [{
             updateMask: "amountMicros",
@@ -969,7 +970,8 @@ export function registerGoogleAdsTools(server: McpServer): void {
         requireExplicitIntent(params.explicit_user_intent, "pause this campaign");
         const cid = sanitizeCustomerId(params.customer_id);
         if (!cid) throw new Error("Invalid customer_id");
-        const resourceName = `customers/${cid}/campaigns/${params.campaign_id}`;
+        const campaignId = validateNumericId(params.campaign_id, "campaign_id");
+        const resourceName = `customers/${cid}/campaigns/${campaignId}`;
         const body = {
           operations: [{
             updateMask: "status",
@@ -1000,7 +1002,8 @@ export function registerGoogleAdsTools(server: McpServer): void {
         requireExplicitIntent(params.explicit_user_intent, "resume this campaign");
         const cid = sanitizeCustomerId(params.customer_id);
         if (!cid) throw new Error("Invalid customer_id");
-        const resourceName = `customers/${cid}/campaigns/${params.campaign_id}`;
+        const campaignId = validateNumericId(params.campaign_id, "campaign_id");
+        const resourceName = `customers/${cid}/campaigns/${campaignId}`;
         const body = {
           operations: [{
             updateMask: "status",
@@ -1064,34 +1067,6 @@ function registerSearchTool(
       }
     }
   );
-}
-
-async function fetchListAccounts(c: GoogleAdsClient, url: string): Promise<{ resourceNames?: string[] }> {
-  // listAccessibleCustomers uses GET and no customer in path. Use the client's
-  // request plumbing by exposing a tiny convenience — we have to inline it
-  // because the public methods all POST to customer-scoped urls. Build a
-  // minimal GET via fetch + auth headers reused from the client.
-  // To keep things small, we use a private trampoline through `mutate` by
-  // detecting the special listAccessible URL pattern in the client. Simpler:
-  // call the GET directly here using the existing token from the client.
-  const cfg = (c as unknown as { config: import("../types.js").GoogleAdsConfig }).config;
-  const { TokenStore } = await import("../services/token-store.js");
-  const tokens = await new TokenStore(cfg.tokenPath).read();
-  if (!tokens?.access_token) {
-    throw new Error("Google Ads token not found. Run `google-ads-mcp-server auth` first.");
-  }
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${tokens.access_token}`,
-    Accept: "application/json",
-    "developer-token": cfg.developerToken
-  };
-  if (cfg.loginCustomerId) headers["login-customer-id"] = cfg.loginCustomerId;
-  const res = await fetch(url, { method: "GET", headers });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Google Ads API HTTP ${res.status}: ${text}`);
-  }
-  return res.json() as Promise<{ resourceNames?: string[] }>;
 }
 
 function renderDailyReport(input: {
@@ -1213,7 +1188,8 @@ function resolveCacheSettings(): { enabled: boolean; path: string; ttlSeconds: n
   const v = (k: keyof typeof sources.values) => sources.values[k];
   const rawEnabled = v("GOOGLE_ADS_CACHE");
   const enabled = Boolean(rawEnabled && ["1", "true", "yes", "on", "sqlite"].includes(rawEnabled.toLowerCase()));
-  const path = v("GOOGLE_ADS_CACHE_PATH") ?? join(homedir(), ".google-ads-mcp", "cache.sqlite");
+  const rawPath = v("GOOGLE_ADS_CACHE_PATH") ?? join(homedir(), ".google-ads-mcp", "cache.sqlite");
+  const path = enabled ? resolveSafeLocalPath(rawPath, { label: "GOOGLE_ADS_CACHE_PATH", allowTmpDir: true }) : rawPath;
   const ttlRaw = v("GOOGLE_ADS_CACHE_TTL_SECONDS");
   const ttl = ttlRaw && Number.isFinite(Number(ttlRaw)) && Number(ttlRaw) >= 0 ? Math.floor(Number(ttlRaw)) : DEFAULT_CACHE_TTL_SECONDS;
   return { enabled, path, ttlSeconds: ttl };

@@ -6,8 +6,8 @@ Live machine-readable audit: `google_ads_privacy_audit`. This doc explains what 
 
 | Path | Contents | Permissions |
 |---|---|---|
-| `~/.google-ads-mcp/config.json` | developer_token, client_id, client_secret, login_customer_id, privacy_mode, allow_mutations | `0600` |
-| `~/.google-ads-mcp/tokens.json` | access_token, refresh_token, expires_at, scope | `0600` |
+| `~/.google-ads-mcp/config.json` | Encrypted `developer_token` & `client_secret` (AES-256-GCM) plus non-secret settings (`client_id`, `login_customer_id`, `privacy_mode`, `allow_mutations`) | `0600` |
+| `~/.google-ads-mcp/tokens.json` | Encrypted OAuth token envelope (AES-256-GCM; optional `GOOGLE_ADS_TOKEN_STORAGE=keychain`, `GOOGLE_ADS_TOKEN_KEY`, or `GOOGLE_ADS_TOKEN_STORAGE=memory` for zero-disk mode) | `0600` |
 | `~/.google-ads-mcp/cache.sqlite` (optional) | Cached GAQL responses, keyed by URL+body | `0600` |
 | `~/.delx-wellness/profile.json` (shared) | Preferred name, language, timezone, etc. **NEVER** secrets. | `0600` |
 

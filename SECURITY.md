@@ -20,9 +20,18 @@ Out of scope:
 
 ## Hardening notes
 
-- **OAuth tokens** are stored at `~/.google-ads-mcp/tokens.json` with `0600` permissions, never returned by tools, and never logged.
-- **Developer token + client secret** live in `~/.google-ads-mcp/config.json` (`0600`) when written via setup; you may also pass them via env vars.
-- **Error messages** are scrubbed by `redactErrorMessage` to remove `Bearer ...`, `access_token=...`, `refresh_token=...`, `client_secret=...`, `developer-token=...`, and email addresses before they leave the process.
+- **OAuth tokens** are encrypted at rest with **AES-256-GCM** (`~/.google-ads-mcp/tokens.json`, `0600` file / `0700` dir, atomic `O_EXCL|O_NOFOLLOW` writes), never returned by tools, and never logged. Legacy plaintext token files (`0600`) are transparently migrated to encrypted format on first authenticated read; world/group-readable token files are rejected.
+- **Stronger token-storage modes** (opt-in):
+  - `GOOGLE_ADS_TOKEN_STORAGE=keychain` stores the 256-bit wrapping key in the OS Keychain (macOS Keychain / Linux Secret Service) off the filesystem.
+  - `GOOGLE_ADS_TOKEN_KEY=<secret>` derives the AES-256-GCM key from an external secret manager / env var (never stored on disk).
+  - `GOOGLE_ADS_TOKEN_STORAGE=memory` keeps OAuth tokens strictly in memory (seeded from `GOOGLE_ADS_REFRESH_TOKEN` / `GOOGLE_ADS_ACCESS_TOKEN`), with zero token writes to disk.
+- **Developer token + client secret** in `~/.google-ads-mcp/config.json` (`0600`) are encrypted at rest when written via `setup` (legacy plaintext configs remain readable); you may also pass them via env vars.
+- **SSRF & local file disclosure defenses**:
+  - Outbound HTTP calls enforce an HTTPS allowlist (`googleads.googleapis.com`, `oauth2.googleapis.com`), reject private/loopback/link-local/cloud-metadata IPs and `file://` URIs, disable automatic redirect following (`redirect: "manual"` + 3xx rejection), and send OAuth revocation tokens in the POST body (RFC 7009) instead of query strings.
+  - `GOOGLE_ADS_REDIRECT_URI` only allows explicit-port loopback `http://` or public non-private `https://` callbacks; OAuth scopes are restricted to `https://www.googleapis.com/auth/adwords`.
+  - `GOOGLE_ADS_TOKEN_PATH` and `GOOGLE_ADS_CACHE_PATH` reject `file://` URIs, `..` traversal, symlinks (`O_NOFOLLOW`), sensitive credential directories (`~/.ssh`, `~/.aws`, etc.), and paths outside user home/temp; JSON parse errors never leak file snippets.
+  - Standalone HTTP transport (`--http`) rejects untrusted `Host` and `Origin` headers with `403` to prevent DNS rebinding.
+- **Error messages** are scrubbed by `redactErrorMessage` to remove `Bearer ...`, Google OAuth tokens (`ya29.`, `1//`, `GOCSPX-`), query-string tokens, `access_token=...`, `refresh_token=...`, `client_secret=...`, `developer-token=...`, and email addresses before they leave the process.
 - **Customer ids** are partial-redacted (`123-***-7890`) in default `structured` privacy mode. `raw` mode returns full ids — opt-in only.
 - **Mutations are disabled by default** behind `GOOGLE_ADS_ALLOW_MUTATIONS`. Every mutation is logged to stderr with the resource name. Enable only after explicit user approval.
 - **Stdio transport** logs to stderr exclusively to avoid corrupting JSON-RPC on stdout.
