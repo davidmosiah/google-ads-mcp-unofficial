@@ -4,6 +4,12 @@ import { DEFAULT_SCOPES } from "../constants.js";
 import { DEFAULT_CACHE_TTL_SECONDS } from "./cache.js";
 import type { GoogleAdsConfig, PrivacyMode } from "../types.js";
 import { loadConfigSources } from "./local-config.js";
+import {
+  parseTokenStorageMode,
+  resolveSafeLocalPath,
+  validateOAuthScopes,
+  validateRedirectUri
+} from "./security.js";
 
 function env(name: string): string | undefined {
   const value = process.env[name];
@@ -11,16 +17,19 @@ function env(name: string): string | undefined {
 }
 
 export function getConfig(): GoogleAdsConfig {
-  const sources = loadConfigSources(process.env, homedir());
+  const homeDir = homedir();
+  const sources = loadConfigSources(process.env, homeDir);
   const value = (name: keyof typeof sources.values) => env(name) ?? sources.values[name];
   const developerToken = value("GOOGLE_ADS_DEVELOPER_TOKEN");
   const clientId = value("GOOGLE_ADS_CLIENT_ID");
   const clientSecret = value("GOOGLE_ADS_CLIENT_SECRET");
-  const redirectUri = value("GOOGLE_ADS_REDIRECT_URI") ?? "http://127.0.0.1:3000/callback";
+  const rawRedirectUri = value("GOOGLE_ADS_REDIRECT_URI") ?? "http://127.0.0.1:3000/callback";
   const loginCustomerId = sanitizeCustomerId(value("GOOGLE_ADS_LOGIN_CUSTOMER_ID"));
-  const tokenPath = value("GOOGLE_ADS_TOKEN_PATH") ?? join(homedir(), ".google-ads-mcp", "tokens.json");
-  const cachePath = value("GOOGLE_ADS_CACHE_PATH") ?? join(homedir(), ".google-ads-mcp", "cache.sqlite");
-  const scopes = (value("GOOGLE_ADS_SCOPES")?.split(/[ ,]+/).filter(Boolean)) ?? DEFAULT_SCOPES;
+  const tokenStorageMode = parseTokenStorageMode(value("GOOGLE_ADS_TOKEN_STORAGE"));
+  const tokenEncryptionKey = env("GOOGLE_ADS_TOKEN_KEY");
+  const rawTokenPath = value("GOOGLE_ADS_TOKEN_PATH") ?? join(homeDir, ".google-ads-mcp", "tokens.json");
+  const rawCachePath = value("GOOGLE_ADS_CACHE_PATH") ?? join(homeDir, ".google-ads-mcp", "cache.sqlite");
+  const rawScopes = (value("GOOGLE_ADS_SCOPES")?.split(/[ ,]+/).filter(Boolean)) ?? DEFAULT_SCOPES;
   const privacyMode = parsePrivacyMode(value("GOOGLE_ADS_PRIVACY_MODE"));
   const allowMutations = parseBool(value("GOOGLE_ADS_ALLOW_MUTATIONS"), false);
   const cacheEnabled = parseBool(value("GOOGLE_ADS_CACHE"), false);
@@ -39,6 +48,15 @@ export function getConfig(): GoogleAdsConfig {
     );
   }
 
+  const redirectUri = validateRedirectUri(rawRedirectUri);
+  const scopes = validateOAuthScopes(rawScopes);
+  const tokenPath = tokenStorageMode === "memory"
+    ? rawTokenPath
+    : resolveSafeLocalPath(rawTokenPath, { homeDir, label: "GOOGLE_ADS_TOKEN_PATH" });
+  const cachePath = cacheEnabled || Boolean(value("GOOGLE_ADS_CACHE_PATH"))
+    ? resolveSafeLocalPath(rawCachePath, { homeDir, label: "GOOGLE_ADS_CACHE_PATH", allowTmpDir: true })
+    : rawCachePath;
+
   return {
     developerToken: developerToken!,
     clientId: clientId!,
@@ -47,6 +65,8 @@ export function getConfig(): GoogleAdsConfig {
     loginCustomerId,
     scopes,
     tokenPath,
+    tokenStorageMode,
+    tokenEncryptionKey,
     privacyMode,
     allowMutations,
     cacheEnabled,
@@ -72,9 +92,11 @@ function parseBool(value: string | undefined, fallback: boolean): boolean {
   return ["1", "true", "yes", "on", "sqlite"].includes(value.toLowerCase());
 }
 
-/** Strip dashes / non-digit characters from a customer id ("123-456-7890" → "1234567890"). */
+/** Strip dashes / spaces from a customer id ("123-456-7890" → "1234567890"), rejecting non-ID junk. */
 export function sanitizeCustomerId(value: string | undefined): string | undefined {
   if (!value) return undefined;
-  const digits = value.replace(/[^\d]/g, "");
-  return digits || undefined;
+  const trimmed = value.trim();
+  if (!/^[\d\s-]{7,20}$/.test(trimmed)) return undefined;
+  const digits = trimmed.replace(/[^\d]/g, "");
+  return /^\d{7,15}$/.test(digits) ? digits : undefined;
 }

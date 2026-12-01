@@ -12,9 +12,10 @@
 // implicitly overwritten on the next miss for the same key.
 
 import { createHash } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { chmodSync, existsSync } from "node:fs";
 import { dirname } from "node:path";
 import Database from "better-sqlite3";
+import { enforcePrivateDirPermissionsSync, resolveSafeLocalPath } from "./security.js";
 
 export const DEFAULT_CACHE_TTL_SECONDS = 60;
 
@@ -51,12 +52,16 @@ export interface CacheClearResult extends Record<string, unknown> {
 
 export class GoogleAdsCache {
   private db: Database.Database;
+  private readonly safePath: string;
 
   constructor(private readonly path: string, public readonly defaultTtlSeconds: number = DEFAULT_CACHE_TTL_SECONDS) {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    this.db = new Database(path);
+    this.safePath = resolveSafeLocalPath(path, { label: "GOOGLE_ADS_CACHE_PATH", allowTmpDir: true });
+    enforcePrivateDirPermissionsSync(dirname(this.safePath));
+    resolveSafeLocalPath(this.safePath, { label: "GOOGLE_ADS_CACHE_PATH", allowTmpDir: true });
+    this.db = new Database(this.safePath);
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
+    this.restrictPermissions();
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS api_cache (
         cache_key TEXT PRIMARY KEY,
@@ -68,10 +73,22 @@ export class GoogleAdsCache {
       );
       CREATE INDEX IF NOT EXISTS api_cache_cached_at_ms_idx ON api_cache(cached_at_ms);
     `);
+    this.restrictPermissions();
     // Best-effort migration: drop the pre-0.1.3 schema if it exists alongside.
     // The old table had no cached_at_ms column; if a stale row set is detected,
     // the new INSERTs will fail. We tolerate that quietly — the user can always
     // delete cache.sqlite to reset.
+  }
+
+  private restrictPermissions(): void {
+    if (process.platform === "win32") return;
+    for (const candidate of [this.safePath, `${this.safePath}-wal`, `${this.safePath}-shm`]) {
+      try {
+        if (existsSync(candidate)) chmodSync(candidate, 0o600);
+      } catch {
+        // best effort
+      }
+    }
   }
 
   get(input: CacheLookupInput, options: CacheGetOptions = {}): unknown | undefined {

@@ -30,7 +30,8 @@
 
 import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
-import { join, dirname } from "node:path";
+import { join } from "node:path";
+import { readFileStrict, writeFileAtomicPrivate } from "./security.js";
 
 export type WellnessLanguage = "en" | "pt-BR";
 export type WellnessUnits = "metric" | "imperial";
@@ -219,8 +220,9 @@ async function fileExists(path: string): Promise<boolean> {
 
 async function readProfileFile(path: string): Promise<WellnessProfileDocument | null> {
   try {
-    const raw = await fs.readFile(path, "utf8");
-    const parsed = JSON.parse(raw) as Partial<WellnessProfileDocument>;
+    const file = await readFileStrict(path, { label: "profile file" });
+    if (!file) return null;
+    const parsed = JSON.parse(file.text) as Partial<WellnessProfileDocument>;
     if (parsed?.schema !== "delx-wellness-profile/v1") return null;
     // Structural defaults merge: legacy / partial files often lack one or more
     // sub-objects, and downstream code (buildProfileSummary, missingCriticalFields,
@@ -248,10 +250,7 @@ async function readProfileFile(path: string): Promise<WellnessProfileDocument | 
 }
 
 async function writeProfileFile(path: string, profile: WellnessProfileDocument): Promise<void> {
-  await fs.mkdir(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp.${process.pid}.${Date.now()}`;
-  await fs.writeFile(tmp, JSON.stringify(profile, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
-  await fs.rename(tmp, path);
+  await writeFileAtomicPrivate(path, JSON.stringify(profile, null, 2) + "\n", { label: "profile file" });
 }
 
 /**
@@ -321,7 +320,9 @@ const SECRET_KEY_PATTERNS = /(oauth|token|secret|password|cookie|refresh|api[_-]
 //   - OpenAI sk-...
 //   - "Authorization: ..."
 const SECRET_VALUE_PATTERNS =
-  /(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._-]{20,}|sk_(live|test)_[A-Za-z0-9]{20,}|xox[bporas]-[A-Za-z0-9-]{20,}|github_pat_[A-Za-z0-9_]{20,}|gh[posru]_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|Authorization:\s*[A-Za-z]+\s+[A-Za-z0-9._-]+)/;
+  /(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._-]{20,}|ya29\.[A-Za-z0-9._~+/=-]{10,}|1\/\/[A-Za-z0-9._~+/=-]{10,}|GOCSPX-[A-Za-z0-9._~+/=-]{10,}|sk_(live|test)_[A-Za-z0-9]{20,}|xox[bporas]-[A-Za-z0-9-]{20,}|github_pat_[A-Za-z0-9_]{20,}|gh[posru]_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|Authorization:\s*[A-Za-z]+\s+[A-Za-z0-9._-]+)/;
+
+const FORBIDDEN_PATCH_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function rejectSecretsInPatch(patch: Partial<WellnessProfileDocument>): void {
   function scan(value: unknown, path: string[] = []): void {
@@ -342,6 +343,9 @@ function rejectSecretsInPatch(patch: Partial<WellnessProfileDocument>): void {
     }
     if (typeof value === "object") {
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (FORBIDDEN_PATCH_KEYS.has(k)) {
+          throw new Error(`Refusing disallowed field name '${k}' in profile patch.`);
+        }
         if (SECRET_KEY_PATTERNS.test(k)) {
           throw new Error(
             `Refusing to store secret-like field name '${k}'. ` +

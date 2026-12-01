@@ -4,6 +4,8 @@
 // jitter, and Retry-After header support. Designed to be drop-in around any
 // `fetch(url, init)` call. No new npm dependencies — Node built-ins only.
 
+import { redactErrorMessage } from "./redaction.js";
+
 const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
 
 export interface RetryOptions {
@@ -61,7 +63,7 @@ export async function fetchWithRetry(
 
     const reason = response
       ? `status=${response.status}`
-      : `error=${(networkError instanceof Error ? networkError.message : String(networkError))}`;
+      : `error=${redactErrorMessage(networkError instanceof Error ? networkError.message : String(networkError))}`;
     const retryAfter = response ? parseRetryAfter(response.headers.get("retry-after"), now()) : undefined;
     const backoff = computeBackoff(attempt, base, cap, jitter, retryAfter);
     log(`[${options.vendor}-mcp] retry ${attempt}/${max} after ${backoff}ms (${reason})`);
