@@ -1,6 +1,13 @@
-import { constants, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import {
+  decryptSecretPayload,
+  encryptSecretPayload,
+  formatFileMode,
+  isEncryptedEnvelope,
+  readFileStrictSync,
+  writeFileAtomicPrivateSync
+} from "./security.js";
 
 export const LOCAL_CONFIG_KEYS = [
   "GOOGLE_ADS_DEVELOPER_TOKEN",
@@ -9,6 +16,7 @@ export const LOCAL_CONFIG_KEYS = [
   "GOOGLE_ADS_REDIRECT_URI",
   "GOOGLE_ADS_LOGIN_CUSTOMER_ID",
   "GOOGLE_ADS_TOKEN_PATH",
+  "GOOGLE_ADS_TOKEN_STORAGE",
   "GOOGLE_ADS_SCOPES",
   "GOOGLE_ADS_PRIVACY_MODE",
   "GOOGLE_ADS_ALLOW_MUTATIONS",
@@ -16,6 +24,11 @@ export const LOCAL_CONFIG_KEYS = [
   "GOOGLE_ADS_CACHE_PATH",
   "GOOGLE_ADS_CACHE_TTL_SECONDS"
 ] as const;
+
+const SECRET_CONFIG_KEYS = new Set<LocalConfigKey>([
+  "GOOGLE_ADS_DEVELOPER_TOKEN",
+  "GOOGLE_ADS_CLIENT_SECRET"
+]);
 
 export type LocalConfigKey = typeof LOCAL_CONFIG_KEYS[number];
 export type LocalGoogleAdsConfig = Partial<Record<LocalConfigKey, string>>;
@@ -26,6 +39,7 @@ export interface LocalConfigReadResult {
   values: LocalGoogleAdsConfig;
   permissions?: string;
   secure_permissions?: boolean;
+  encrypted_secrets?: boolean;
   error?: string;
 }
 
@@ -41,36 +55,88 @@ export function getLocalConfigPath(homeDir = homedir()): string {
 
 export function readLocalConfig(homeDir = homedir()): LocalConfigReadResult {
   const path = getLocalConfigPath(homeDir);
-  if (!existsSync(path)) return { path, exists: false, values: {} };
   try {
-    const stat = statSync(path);
-    const permissions = (stat.mode & 0o777).toString(8).padStart(3, "0");
-    const securePermissions = process.platform === "win32" ? true : (stat.mode & 0o077) === 0;
-    const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-    const values = Object.fromEntries(
-      LOCAL_CONFIG_KEYS
-        .map((key) => [key, typeof raw[key] === "string" && (raw[key] as string).trim() ? (raw[key] as string).trim() : undefined] as const)
-        .filter(([, value]) => value)
-    ) as LocalGoogleAdsConfig;
-    return { path, exists: true, values, permissions, secure_permissions: securePermissions };
+    const file = readFileStrictSync(path, {
+      homeDir,
+      label: "local config file",
+      requirePrivatePermissions: false
+    });
+    if (!file) return { path, exists: false, values: {} };
+    const permissions = formatFileMode(file.mode);
+    let raw: unknown;
+    try {
+      raw = JSON.parse(file.text);
+    } catch {
+      return {
+        path: file.path,
+        exists: true,
+        values: {},
+        permissions,
+        secure_permissions: file.securePermissions,
+        error: "Local config file is not valid JSON."
+      };
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return {
+        path: file.path,
+        exists: true,
+        values: {},
+        permissions,
+        secure_permissions: file.securePermissions,
+        error: "Local config file must be a JSON object."
+      };
+    }
+    const record = raw as Record<string, unknown>;
+    const values: LocalGoogleAdsConfig = {};
+    let sawSecret = false;
+    let allSecretsEncrypted = true;
+
+    for (const key of LOCAL_CONFIG_KEYS) {
+      const entry = record[key];
+      if (SECRET_CONFIG_KEYS.has(key) && isEncryptedEnvelope(entry)) {
+        sawSecret = true;
+        const decrypted = decryptSecretPayload(entry).trim();
+        if (decrypted) values[key] = decrypted;
+      } else if (typeof entry === "string" && entry.trim()) {
+        if (SECRET_CONFIG_KEYS.has(key)) {
+          sawSecret = true;
+          allSecretsEncrypted = false;
+        }
+        values[key] = entry.trim();
+      }
+    }
+
+    return {
+      path: file.path,
+      exists: true,
+      values,
+      permissions,
+      secure_permissions: file.securePermissions,
+      encrypted_secrets: sawSecret ? allSecretsEncrypted : undefined
+    };
   } catch (error) {
-    return { path, exists: true, values: {}, error: (error as Error).message };
+    return { path, exists: false, values: {}, error: (error as Error).message };
   }
 }
 
 export function writeLocalConfig(values: LocalGoogleAdsConfig, homeDir = homedir()): string {
   const path = getLocalConfigPath(homeDir);
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const clean = Object.fromEntries(
-    LOCAL_CONFIG_KEYS
-      .map((key) => [key, values[key]] as const)
-      .filter(([, value]) => typeof value === "string" && value.trim())
+  const serialized: Record<string, unknown> = {};
+  for (const key of LOCAL_CONFIG_KEYS) {
+    const val = values[key];
+    if (typeof val !== "string" || !val.trim()) continue;
+    const trimmed = val.trim();
+    if (SECRET_CONFIG_KEYS.has(key)) {
+      serialized[key] = encryptSecretPayload(trimmed, "google-ads-mcp-secret-enc-v1");
+    } else {
+      serialized[key] = trimmed;
+    }
+  }
+  return writeFileAtomicPrivateSync(
+    path,
+    `${JSON.stringify(serialized, null, 2)}\n`,
+    { homeDir, label: "local config file" }
   );
-  const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, `${JSON.stringify(clean, null, 2)}\n`, { mode: constants.S_IRUSR | constants.S_IWUSR });
-  renameSync(tmp, path);
-  chmodSync(path, 0o600);
-  return path;
 }
 
 export function loadConfigSources(env: Record<string, string | undefined> = process.env, homeDir = homedir()): EffectiveConfigSources {

@@ -1,12 +1,13 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { createInterface as createCallbackInterface } from "node:readline";
 import { createInterface as createPromptInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { NPM_PACKAGE_NAME, PINNED_NPM_PACKAGE } from "../constants.js";
 import { hermesConfigSnippet, hermesSkillMarkdown, parseAgentClientName, type AgentClientName } from "../services/agent-manifest.js";
 import { writeLocalConfig, type LocalGoogleAdsConfig } from "../services/local-config.js";
+import { readFileStrictSync, validateRedirectUri, writeFileAtomicPrivateSync } from "../services/security.js";
 import { runAuthCommand } from "./auth.js";
 
 interface SetupOptions {
@@ -68,7 +69,7 @@ export async function runSetupCommand(args: string[]): Promise<number> {
     if (clientConfig.hermes_skill_path) console.log(`  v  Hermes skill       ${clientConfig.hermes_skill_path}`);
     if (options.allowMutations) console.log(`  !  Mutations enabled  (GOOGLE_ADS_ALLOW_MUTATIONS) — review every change`);
     console.log("");
-    console.log("Secrets were saved only in the local config file (chmod 600).");
+    console.log("Secrets were saved encrypted in the local config file (chmod 600).");
     console.log(`-> Next: ${setupOutput.next_step}`);
   }
 
@@ -89,7 +90,7 @@ async function parseSetupOptions(args: string[]): Promise<SetupOptions> {
   const developerToken = required(answers, "developer-token", "Google Ads Developer Token");
   const clientId = required(answers, "client-id", "Google OAuth Client ID");
   const clientSecret = required(answers, "client-secret", "Google OAuth Client Secret");
-  const redirectUri = answers.get("redirect-uri") ?? "http://127.0.0.1:3000/callback";
+  const redirectUri = validateRedirectUri(answers.get("redirect-uri") ?? "http://127.0.0.1:3000/callback");
   const loginCustomerId = answers.get("login-customer-id");
   const privacyMode = parsePrivacyMode(answers.get("privacy-mode") ?? "structured");
   const allowMutations = flags.has("allow-mutations") || answers.get("allow-mutations") === "true";
@@ -192,9 +193,7 @@ function writeClientConfig(client: AgentClientName, homeDir: string): ClientConf
   if (client === "claude") return { path: mergeClaudeConfig(homeDir) };
   if (client === "hermes") return writeHermesClientConfig(homeDir);
   const path = join(homeDir, ".google-ads-mcp", "mcp-configs", `${client}.json`);
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeFileSync(path, `${JSON.stringify(mcpConfigSnippet(), null, 2)}\n`, { mode: 0o600 });
-  chmodSync(path, 0o600);
+  writeFileAtomicPrivateSync(path, `${JSON.stringify(mcpConfigSnippet(), null, 2)}\n`, { homeDir, label: "MCP client config" });
   return { path };
 }
 
@@ -202,10 +201,10 @@ function mergeClaudeConfig(homeDir: string): string {
   const path = process.platform === "darwin"
     ? join(homeDir, "Library", "Application Support", "Claude", "claude_desktop_config.json")
     : join(homeDir, ".google-ads-mcp", "mcp-configs", "claude-desktop.json");
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   let existing: Record<string, unknown> = {};
   try {
-    existing = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    const file = readFileStrictSync(path, { homeDir, label: "Claude Desktop config" });
+    if (file) existing = JSON.parse(file.text) as Record<string, unknown>;
   } catch {
     existing = {};
   }
@@ -217,8 +216,7 @@ function mergeClaudeConfig(homeDir: string): string {
       "google-ads": mcpConfigSnippet().mcpServers["google-ads"]
     }
   };
-  writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
-  chmodSync(path, 0o600);
+  writeFileAtomicPrivateSync(path, `${JSON.stringify(next, null, 2)}\n`, { homeDir, label: "Claude Desktop config" });
   return path;
 }
 
@@ -236,12 +234,9 @@ function mcpConfigSnippet() {
 function writeHermesClientConfig(homeDir: string): ClientConfigResult {
   const configPath = join(homeDir, ".hermes", "config.yaml");
   const skillPath = join(homeDir, ".hermes", "skills", "google-ads-mcp", "SKILL.md");
-  mkdirSync(dirname(configPath), { recursive: true, mode: 0o700 });
-  mkdirSync(dirname(skillPath), { recursive: true, mode: 0o700 });
 
-  const backupPath = mergeHermesConfig(configPath);
-  writeFileSync(skillPath, `${hermesSkillMarkdown()}\n`, { mode: 0o600 });
-  chmodSync(skillPath, 0o600);
+  const backupPath = mergeHermesConfig(configPath, homeDir);
+  writeFileAtomicPrivateSync(skillPath, `${hermesSkillMarkdown()}\n`, { homeDir, label: "Hermes skill" });
 
   return {
     path: configPath,
@@ -254,28 +249,26 @@ function writeHermesClientConfig(homeDir: string): ClientConfigResult {
   };
 }
 
-function mergeHermesConfig(configPath: string): string | undefined {
+function mergeHermesConfig(configPath: string, homeDir: string): string | undefined {
   const snippet = hermesConfigSnippet();
   if (!existsSync(configPath)) {
-    writeFileSync(configPath, `${snippet}\n`, { mode: 0o600 });
-    chmodSync(configPath, 0o600);
+    writeFileAtomicPrivateSync(configPath, `${snippet}\n`, { homeDir, label: "Hermes config" });
     return undefined;
   }
 
-  const existing = readFileSync(configPath, "utf8");
+  const file = readFileStrictSync(configPath, { homeDir, label: "Hermes config" });
+  const existing = file?.text ?? "";
   if (/google-ads-mcp-unofficial|google-ads-mcp-server|google-ads-mcp/.test(existing) && /^\s*google[-_]ads\s*:/m.test(existing)) {
     if (existing.includes(PINNED_NPM_PACKAGE)) return undefined;
-    const backupPath = backupConfig(configPath);
+    const backupPath = backupConfig(configPath, existing, homeDir);
     const updated = existing.replace(/google-ads-mcp-unofficial(?:@\d+\.\d+\.\d+)?/g, PINNED_NPM_PACKAGE);
-    writeFileSync(configPath, updated, { mode: 0o600 });
-    chmodSync(configPath, 0o600);
+    writeFileAtomicPrivateSync(configPath, updated, { homeDir, label: "Hermes config" });
     return backupPath;
   }
 
-  const backupPath = backupConfig(configPath);
+  const backupPath = backupConfig(configPath, existing, homeDir);
   const next = existing.trimEnd().length ? addHermesGoogleAdsBlock(existing) : snippet;
-  writeFileSync(configPath, next, { mode: 0o600 });
-  chmodSync(configPath, 0o600);
+  writeFileAtomicPrivateSync(configPath, next, { homeDir, label: "Hermes config" });
   return backupPath;
 }
 
@@ -294,12 +287,9 @@ function addHermesGoogleAdsBlock(existing: string): string {
   return `${trimmed}\n\n# Added by ${NPM_PACKAGE_NAME} setup.\nmcp_servers:\n${serverBlock}\n`;
 }
 
-function backupConfig(path: string): string {
+function backupConfig(path: string, existingContent: string, homeDir: string): string {
   const backupPath = `${path}.bak-google-ads-mcp-${new Date().toISOString().replace(/[-:]/g, "").replace(/\..+/, "Z")}`;
-  renameSync(path, backupPath);
-  chmodSync(backupPath, 0o600);
-  writeFileSync(path, readFileSync(backupPath, "utf8"), { mode: 0o600 });
-  chmodSync(path, 0o600);
+  writeFileAtomicPrivateSync(backupPath, existingContent, { homeDir, label: "Hermes config backup" });
   return backupPath;
 }
 

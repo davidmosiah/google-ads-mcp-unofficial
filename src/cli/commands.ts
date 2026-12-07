@@ -96,9 +96,10 @@ function printDoctor(status: Awaited<ReturnType<typeof buildConnectionStatus>>):
   line(check(status.missing_env.length === 0), "Env vars", status.missing_env.length ? `missing: ${status.missing_env.join(", ")}` : undefined);
   line(check(status.config.exists), "Local config", status.config.exists ? `${status.config.source} at ${status.config.path}` : "missing");
   line(check(status.automatic_auth_supported), "Automatic auth redirect", status.automatic_auth_supported ? undefined : "not configured for local callback");
-  line(check(status.token.exists), "Token file", status.token.exists ? status.token.path : "missing");
+  line(check(status.token.exists), "Token file", status.token.exists ? `${status.token.path} (${status.token.storage_mode})` : "missing");
   if (status.token.exists) {
     line(status.token.secure_permissions === false ? fail : ok, "Token permissions", status.token.secure_permissions === false ? "insecure (chmod 600)" : undefined);
+    line(status.token.encrypted === false ? "!" : ok, "Token encryption", status.token.encrypted === false ? "legacy plaintext (auto-encrypts on use)" : (status.token.kdf ?? status.token.storage_mode));
     line(check(Boolean(status.token.has_refresh_token)), "Refresh token", status.token.has_refresh_token ? undefined : "missing");
   }
   line(info, "Privacy mode", status.privacy_mode);
@@ -155,5 +156,7 @@ Optional env:
   GOOGLE_ADS_PRIVACY_MODE        summary | structured (default) | raw
   GOOGLE_ADS_NO_RETRY            Set 'true' to disable retry middleware
   GOOGLE_ADS_CACHE               Set 'true' or 'sqlite' to enable local cache
+  GOOGLE_ADS_TOKEN_STORAGE       encrypted-file (default) | keychain | memory
+  GOOGLE_ADS_TOKEN_KEY           Optional master encryption key for token storage
 `);
 }

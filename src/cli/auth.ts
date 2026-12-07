@@ -1,8 +1,9 @@
 import { createServer } from "node:http";
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn } from "node:child_process";
 import { getConfig } from "../services/config.js";
 import { GoogleAdsClient } from "../services/google-ads-client.js";
+import { isLoopbackHost, validateGoogleAuthBrowserUrl, validateRedirectUri } from "../services/security.js";
 
 export interface LocalRedirectPlan {
   host: string;
@@ -11,14 +12,15 @@ export interface LocalRedirectPlan {
 }
 
 export function parseLocalRedirectUri(value: string): LocalRedirectPlan {
-  const url = new URL(value);
-  const localHosts = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-  if (url.protocol !== "http:" || !localHosts.has(url.hostname) || !url.port) {
+  const safeUri = validateRedirectUri(value);
+  const url = new URL(safeUri);
+  const port = Number(url.port);
+  if (url.protocol !== "http:" || !isLoopbackHost(url.hostname) || !url.port || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("Automatic auth requires a local redirect URI such as http://127.0.0.1:3000/callback.");
   }
   return {
     host: url.hostname === "localhost" ? "127.0.0.1" : url.hostname.replace(/^\[(.*)\]$/, "$1"),
-    port: Number(url.port),
+    port,
     path: url.pathname || "/callback"
   };
 }
@@ -28,7 +30,7 @@ export async function runAuthCommand(args: string[]): Promise<number> {
   const json = args.includes("--json");
   const config = getConfig();
   const redirect = parseLocalRedirectUri(config.redirectUri);
-  const state = randomBytes(4).toString("hex");
+  const state = randomBytes(32).toString("base64url");
   const client = new GoogleAdsClient(config);
   const authUrl = client.authUrl(state);
   const timeoutMs = Number(process.env.GOOGLE_ADS_AUTH_TIMEOUT_MS ?? 300_000);
@@ -103,7 +105,9 @@ function waitForOAuthCode(
         const state = requestUrl.searchParams.get("state");
         if (error) throw new Error(`Google Ads authorization failed: ${error}`);
         if (!code) throw new Error("Google Ads callback did not include a code.");
-        if (state !== expectedState) throw new Error("Google Ads callback state mismatch.");
+        if (!state || !safeStateEquals(state, expectedState)) {
+          throw new Error("Google Ads callback state mismatch.");
+        }
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(successHtml());
         clearTimeout(timeout);
         server.close();
@@ -132,9 +136,17 @@ function waitForOAuthCode(
   });
 }
 
+function safeStateEquals(actual: string, expected: string): boolean {
+  const a = Buffer.from(actual, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
 function openBrowser(url: string): void {
-  const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
-  const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+  const safeUrl = validateGoogleAuthBrowserUrl(url).toString();
+  const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "rundll32.exe" : "xdg-open";
+  const args = process.platform === "win32" ? ["url.dll,FileProtocolHandler", safeUrl] : [safeUrl];
   const child = spawn(command, args, { detached: true, stdio: "ignore" });
   child.unref();
 }
