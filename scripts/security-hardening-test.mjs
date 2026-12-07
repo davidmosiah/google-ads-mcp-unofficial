@@ -13,7 +13,12 @@ import { GoogleAdsClient } from "../dist/services/google-ads-client.js";
 import { readLocalConfig, writeLocalConfig } from "../dist/services/local-config.js";
 import { updateProfile } from "../dist/services/profile-store.js";
 import { redactErrorMessage } from "../dist/services/redaction.js";
-import { assertSafeOutboundUrl, validateGoogleAuthBrowserUrl } from "../dist/services/security.js";
+import {
+  assertSafeOutboundUrl,
+  isAllowedHttpHostHeader,
+  isAllowedHttpOriginHeader,
+  validateGoogleAuthBrowserUrl
+} from "../dist/services/security.js";
 import { TokenStore } from "../dist/services/token-store.js";
 import { getToolCalls } from "../dist/cli/tool-calls.js";
 
@@ -246,6 +251,43 @@ try {
     assert.equal(status.token.encrypted, true);
     assert.equal(status.ready_for_google_ads_api, true);
     await store.clear();
+
+    // Clearing memory storage must keep env-seeded tokens cleared across read/inspect and new instances.
+    assert.equal(await store.read(), null, "cleared memory TokenStore must not re-seed from env on read()");
+    const afterClearInspect = await store.inspect(Math.floor(Date.now() / 1000));
+    assert.equal(afterClearInspect.exists, false, "cleared memory TokenStore must report exists=false on inspect()");
+
+    const freshStore = new TokenStore(phantomPath, {
+      homeDir: home,
+      storageMode: "memory",
+      env: {
+        GOOGLE_ADS_TOKEN_STORAGE: "memory",
+        GOOGLE_ADS_ACCESS_TOKEN: "ya29.mem_access",
+        GOOGLE_ADS_REFRESH_TOKEN: "1//mem_refresh"
+      }
+    });
+    assert.equal(await freshStore.read(), null, "new TokenStore on cleared memory key must not re-seed from env");
+    assert.equal((await freshStore.inspect(Math.floor(Date.now() / 1000))).exists, false);
+
+    const statusAfterClear = await buildConnectionStatus({
+      homeDir: home,
+      env: {
+        GOOGLE_ADS_DEVELOPER_TOKEN: "dev",
+        GOOGLE_ADS_CLIENT_ID: "cid",
+        GOOGLE_ADS_CLIENT_SECRET: "sec",
+        GOOGLE_ADS_TOKEN_STORAGE: "memory",
+        GOOGLE_ADS_TOKEN_PATH: phantomPath,
+        GOOGLE_ADS_ACCESS_TOKEN: "ya29.mem_access",
+        GOOGLE_ADS_REFRESH_TOKEN: "1//mem_refresh"
+      }
+    });
+    assert.equal(statusAfterClear.token.exists, false);
+    assert.equal(statusAfterClear.ready_for_google_ads_api, false);
+
+    // Writing a fresh token after clear() must still succeed.
+    await freshStore.write({ access_token: "ya29.post_clear_new", refresh_token: "1//post_clear_refresh" });
+    assert.equal((await freshStore.read())?.access_token, "ya29.post_clear_new");
+    await freshStore.clear();
   });
 
   await test("Local config encrypts developer token and client secret at rest while keeping legacy read compatibility", async () => {
@@ -689,6 +731,67 @@ try {
         body: rpcBody
       });
       assert.equal(goodOrigin.status, 200, `Trusted loopback Origin must succeed, got ${goodOrigin.status}`);
+    } finally {
+      child.kill("SIGTERM");
+      await new Promise((resolve) => { child.once("exit", resolve); setTimeout(resolve, 2000).unref(); });
+    }
+  });
+
+  await test("HTTP wildcard bind (0.0.0.0 / ::) separates bind address from allowed Host/Origin policy", async () => {
+    const policy = {
+      bindHost: "0.0.0.0",
+      port: 3000,
+      allowedHosts: ["mcp.example.com", "10.0.0.5", "*"],
+      allowedOrigin: "https://app.example.com"
+    };
+    assert.equal(isAllowedHttpHostHeader("127.0.0.1:3000", policy), true, "loopback Host should work for local health checks");
+    assert.equal(isAllowedHttpHostHeader("localhost:3000", policy), true);
+    assert.equal(isAllowedHttpHostHeader("mcp.example.com", policy), true, "explicit allowed host without port should be accepted");
+    assert.equal(isAllowedHttpHostHeader("10.0.0.5:3000", policy), true, "explicit allowed interface IP should be accepted");
+    assert.equal(isAllowedHttpHostHeader("app.example.com", policy), true, "host from allowedOrigin should be accepted");
+    assert.equal(isAllowedHttpHostHeader("0.0.0.0:3000", policy), false, "wildcard bind address must not be treated as a trusted Host");
+    assert.equal(isAllowedHttpHostHeader("evil.attacker.test:3000", policy), false, "untrusted host must be rejected even if '*' was passed");
+    assert.equal(isAllowedHttpHostHeader("10.0.0.5:9999", policy), false, "mismatched port must be rejected");
+
+    const ipv6Policy = { bindHost: "::", port: 3000 };
+    assert.equal(isAllowedHttpHostHeader("[::1]:3000", ipv6Policy), true);
+    assert.equal(isAllowedHttpHostHeader("[::]:3000", ipv6Policy), false);
+    assert.equal(isAllowedHttpOriginHeader("http://0.0.0.0:3000", { bindHost: "0.0.0.0", port: 3000 }), false);
+    assert.equal(isAllowedHttpOriginHeader("http://127.0.0.1:3000", { bindHost: "0.0.0.0", port: 3000 }), true);
+
+    const port = await unusedPort();
+    const child = spawn(process.execPath, ["dist/index.js", "--http"], {
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: home,
+        GOOGLE_ADS_MCP_HOST: "0.0.0.0",
+        GOOGLE_ADS_MCP_PORT: String(port),
+        GOOGLE_ADS_MCP_ALLOWED_HOSTS: "mcp.example.com, 10.0.0.5"
+      },
+      stdio: ["ignore", "ignore", "pipe"]
+    });
+    let stderr = "";
+    child.stderr.on("data", (c) => { stderr += c.toString(); });
+    try {
+      let ready = false;
+      for (let i = 0; i < 60; i += 1) {
+        try {
+          const r = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(500) });
+          if (r.ok) { ready = true; break; }
+        } catch {}
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(ready, `HTTP server on 0.0.0.0 failed to respond to loopback /health: ${stderr}`);
+
+      const rpcBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+      const allowedHost = await rawHttpPost({ port, hostHeader: `mcp.example.com:${port}`, body: rpcBody });
+      assert.equal(allowedHost.status, 200, `Explicitly allowed Host on 0.0.0.0 must succeed, got ${allowedHost.status}`);
+
+      const wildcardHost = await rawHttpPost({ port, hostHeader: `0.0.0.0:${port}`, body: rpcBody });
+      assert.equal(wildcardHost.status, 403, `Wildcard Host 0.0.0.0 must be rejected with 403, got ${wildcardHost.status}`);
+
+      const untrustedHost = await rawHttpPost({ port, hostHeader: `evil.attacker.test:${port}`, body: rpcBody });
+      assert.equal(untrustedHost.status, 403, `Untrusted Host on 0.0.0.0 must be rejected with 403, got ${untrustedHost.status}`);
     } finally {
       child.kill("SIGTERM");
       await new Promise((resolve) => { child.once("exit", resolve); setTimeout(resolve, 2000).unref(); });

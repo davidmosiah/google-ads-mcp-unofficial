@@ -22,7 +22,7 @@ npx -y google-ads-mcp-unofficial --http
 # POST http://127.0.0.1:3000/mcp   (sessionless)
 ```
 
-Env: `GOOGLE_ADS_MCP_HOST`, `GOOGLE_ADS_MCP_PORT`, `GOOGLE_ADS_MCP_TRANSPORT=http`.
+Env: `GOOGLE_ADS_MCP_HOST`, `GOOGLE_ADS_MCP_PORT`, `GOOGLE_ADS_MCP_ALLOWED_HOSTS`, `GOOGLE_ADS_MCP_ALLOWED_ORIGIN`, `GOOGLE_ADS_MCP_TRANSPORT=http`.
 
 
 ## Quick start (30 seconds)

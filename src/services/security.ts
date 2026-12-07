@@ -84,11 +84,16 @@ const SENSITIVE_HOME_RELATIVE_PREFIXES = [
 ];
 
 const LOOPBACK_HOSTS = new Set<string>(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const WILDCARD_BIND_HOSTS = new Set<string>(["0.0.0.0", "::", "[::]"]);
 
 // ── Outbound URL, SSRF, Redirect URI, Scope, and Entity ID Validation ────────
 
 export function isLoopbackHost(host: string): boolean {
   return LOOPBACK_HOSTS.has(host.toLowerCase());
+}
+
+export function isWildcardBindHost(host: string): boolean {
+  return WILDCARD_BIND_HOSTS.has(host.trim().toLowerCase());
 }
 
 export function isPrivateOrSpecialHost(rawHost: string): boolean {
@@ -907,41 +912,119 @@ export interface HttpOriginHostPolicy {
   bindHost: string;
   port: number;
   allowedOrigin?: string;
+  allowedHosts?: readonly string[];
 }
 
-export function isAllowedHttpHostHeader(hostHeader: string | undefined, policy: HttpOriginHostPolicy): boolean {
-  if (!hostHeader) return false;
-  const raw = hostHeader.trim().toLowerCase();
-  if (!raw || CONTROL_CHAR_RE.test(raw) || raw.includes("/") || raw.includes("@")) return false;
+interface ParsedHostPort {
+  host: string;
+  port?: string;
+}
+
+function parseHttpHostAndPort(value: string): ParsedHostPort | null {
+  const raw = value.trim().toLowerCase();
+  if (!raw || raw === "*" || /\s/.test(raw) || CONTROL_CHAR_RE.test(raw) || raw.includes("/") || raw.includes("@")) {
+    return null;
+  }
 
   let parsedHost = raw;
   let parsedPort: string | undefined;
   if (raw.startsWith("[")) {
     const closeIdx = raw.indexOf("]");
-    if (closeIdx < 0) return false;
+    if (closeIdx < 2) return null;
     parsedHost = raw.slice(0, closeIdx + 1);
     const rest = raw.slice(closeIdx + 1);
     if (rest) {
-      if (!rest.startsWith(":")) return false;
+      if (!rest.startsWith(":")) return null;
       parsedPort = rest.slice(1);
     }
   } else {
-    const colonIdx = raw.lastIndexOf(":");
-    if (colonIdx > -1) {
-      parsedHost = raw.slice(0, colonIdx);
-      parsedPort = raw.slice(colonIdx + 1);
+    const firstColon = raw.indexOf(":");
+    const lastColon = raw.lastIndexOf(":");
+    if (firstColon !== lastColon) {
+      // Bare IPv6 literal without brackets (e.g. from config like "::1" or "2001:db8::1").
+      parsedHost = `[${raw}]`;
+    } else if (lastColon > -1) {
+      parsedHost = raw.slice(0, lastColon);
+      parsedPort = raw.slice(lastColon + 1);
     }
   }
 
-  if (parsedPort !== undefined && parsedPort !== String(policy.port)) {
+  if (!parsedHost || parsedHost.includes("*")) return null;
+  if (parsedPort !== undefined && !/^\d{1,5}$/.test(parsedPort)) return null;
+  return { host: parsedHost, port: parsedPort };
+}
+
+export function parseAllowedHttpHosts(value: string | undefined): string[] {
+  if (!value) return [];
+  const results: string[] = [];
+  for (const part of value.split(",")) {
+    const parsed = parseHttpHostAndPort(part);
+    if (!parsed || isWildcardBindHost(parsed.host)) continue;
+    results.push(parsed.port ? `${parsed.host}:${parsed.port}` : parsed.host);
+  }
+  return results;
+}
+
+function matchesExplicitAllowedHost(
+  incoming: ParsedHostPort,
+  policy: HttpOriginHostPolicy
+): boolean {
+  const candidates: ParsedHostPort[] = [];
+
+  for (const entry of policy.allowedHosts ?? []) {
+    const parsed = parseHttpHostAndPort(entry);
+    if (parsed && !isWildcardBindHost(parsed.host)) {
+      candidates.push(parsed);
+    }
+  }
+
+  if (policy.allowedOrigin) {
+    const explicit = policy.allowedOrigin.trim();
+    if (explicit && explicit !== "*") {
+      try {
+        const originUrl = new URL(explicit);
+        const parsedOriginHost = parseHttpHostAndPort(originUrl.host);
+        if (parsedOriginHost && !isWildcardBindHost(parsedOriginHost.host)) {
+          candidates.push(parsedOriginHost);
+        }
+      } catch {
+        // Ignore malformed allowedOrigin here; isAllowedHttpOriginHeader fails closed.
+      }
+    }
+  }
+
+  const expectedBindPort = String(policy.port);
+  return candidates.some((allowed) => {
+    if (incoming.host !== allowed.host) return false;
+    if (allowed.port !== undefined) {
+      return incoming.port === allowed.port;
+    }
+    return incoming.port === undefined || incoming.port === expectedBindPort;
+  });
+}
+
+export function isAllowedHttpHostHeader(hostHeader: string | undefined, policy: HttpOriginHostPolicy): boolean {
+  if (!hostHeader) return false;
+  const incoming = parseHttpHostAndPort(hostHeader);
+  if (!incoming || isWildcardBindHost(incoming.host)) return false;
+
+  if (matchesExplicitAllowedHost(incoming, policy)) {
+    return true;
+  }
+
+  if (incoming.port !== undefined && incoming.port !== String(policy.port)) {
     return false;
   }
 
-  if (isLoopbackHost(policy.bindHost)) {
-    return isLoopbackHost(parsedHost);
+  if (isLoopbackHost(policy.bindHost) || isWildcardBindHost(policy.bindHost)) {
+    return isLoopbackHost(incoming.host);
   }
-  const normalizedBind = policy.bindHost.toLowerCase();
-  return parsedHost === normalizedBind || parsedHost === `[${normalizedBind}]`;
+
+  const normalizedBind = parseHttpHostAndPort(policy.bindHost)?.host;
+  if (!normalizedBind || isWildcardBindHost(normalizedBind)) {
+    return false;
+  }
+  return incoming.host === normalizedBind;
 }
 
 export function isAllowedHttpOriginHeader(originHeader: string | undefined, policy: HttpOriginHostPolicy): boolean {
@@ -966,7 +1049,7 @@ export function isAllowedHttpOriginHeader(originHeader: string | undefined, poli
     }
   }
 
-  if (isLoopbackHost(policy.bindHost)) {
+  if (isLoopbackHost(policy.bindHost) || isWildcardBindHost(policy.bindHost)) {
     const allowed = new Set([
       `http://127.0.0.1:${policy.port}`,
       `http://localhost:${policy.port}`,

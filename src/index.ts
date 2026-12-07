@@ -10,6 +10,7 @@ import { redactErrorMessage } from "./services/redaction.js";
 import {
   isAllowedHttpHostHeader,
   isAllowedHttpOriginHeader,
+  parseAllowedHttpHosts,
   type HttpOriginHostPolicy
 } from "./services/security.js";
 import { registerGoogleAdsTools } from "./tools/google-ads-tools.js";
@@ -31,10 +32,12 @@ async function runHttp(): Promise<void> {
   const host = process.env.GOOGLE_ADS_MCP_HOST ?? "127.0.0.1";
   const port = Number(process.env.GOOGLE_ADS_MCP_PORT ?? 3000);
   const explicitAllowedOrigin = process.env.GOOGLE_ADS_MCP_ALLOWED_ORIGIN?.trim() || undefined;
+  const explicitAllowedHosts = parseAllowedHttpHosts(process.env.GOOGLE_ADS_MCP_ALLOWED_HOSTS);
   const policy: HttpOriginHostPolicy = {
     bindHost: host,
     port,
-    allowedOrigin: explicitAllowedOrigin
+    allowedOrigin: explicitAllowedOrigin,
+    allowedHosts: explicitAllowedHosts.length > 0 ? explicitAllowedHosts : undefined
   };
 
   // DNS rebinding + cross-origin enforcement: reject untrusted Host or Origin

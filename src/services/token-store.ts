@@ -19,7 +19,7 @@ import {
 const LOCK_RETRY_MS = 250;
 const LOCK_TIMEOUT_MS = 15_000;
 
-const MEMORY_TOKENS = new Map<string, GoogleAdsTokenSet>();
+const MEMORY_TOKENS = new Map<string, GoogleAdsTokenSet | null>();
 const MEMORY_LOCKS = new Map<string, Promise<void>>();
 
 export interface TokenStoreOptions {
@@ -111,8 +111,10 @@ export class TokenStore {
 
   async read(): Promise<GoogleAdsTokenSet | null> {
     if (this.storageMode === "memory") {
-      const existing = MEMORY_TOKENS.get(this.memoryKey);
-      if (existing) return { ...existing };
+      if (MEMORY_TOKENS.has(this.memoryKey)) {
+        const existing = MEMORY_TOKENS.get(this.memoryKey);
+        return existing ? { ...existing } : null;
+      }
       const seeded = this.seedFromEnv();
       if (seeded) {
         MEMORY_TOKENS.set(this.memoryKey, { ...seeded });
@@ -152,7 +154,9 @@ export class TokenStore {
 
   async inspect(nowSeconds: number): Promise<TokenInspectionResult> {
     if (this.storageMode === "memory") {
-      const token = MEMORY_TOKENS.get(this.memoryKey) ?? this.seedFromEnv();
+      const token = MEMORY_TOKENS.has(this.memoryKey)
+        ? (MEMORY_TOKENS.get(this.memoryKey) ?? null)
+        : this.seedFromEnv();
       if (!token) {
         return {
           path: "memory",
@@ -284,7 +288,7 @@ export class TokenStore {
 
   async clear(): Promise<void> {
     if (this.storageMode === "memory") {
-      MEMORY_TOKENS.delete(this.memoryKey);
+      MEMORY_TOKENS.set(this.memoryKey, null);
       return;
     }
     const safePath = resolveSafeLocalPath(this.tokenPath, {
