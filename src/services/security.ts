@@ -34,7 +34,7 @@ export type TokenStorageMode = "encrypted-file" | "keychain" | "memory";
 export interface EncryptedEnvelopeV1 {
   format: "google-ads-mcp-token-enc-v1" | "google-ads-mcp-secret-enc-v1";
   alg: "aes-256-gcm";
-  kdf: "env-key-v1" | "keychain-v1" | "machine-scrypt-v1";
+  kdf: "env-key-v1" | "keychain-v1" | "machine-scrypt-v1" | "machine-scrypt-v2";
   salt: string;
   iv: string;
   tag: string;
@@ -663,7 +663,9 @@ function getMachineId(): string {
   return cachedMachineId;
 }
 
-function getMachineUserSeed(): string {
+// The hostname is not stable: macOS changes it with the network and containers get
+// a new one on every run. Only v1 envelopes, never released on npm, still use it.
+function getMachineUserSeed(kdf: "machine-scrypt-v1" | "machine-scrypt-v2"): string {
   let username = "";
   let uid = "";
   let osHome = "";
@@ -676,9 +678,9 @@ function getMachineUserSeed(): string {
     osHome = homedir();
   }
   return [
-    "google-ads-mcp-machine-key-v1",
+    kdf === "machine-scrypt-v1" ? "google-ads-mcp-machine-key-v1" : "google-ads-mcp-machine-key-v2",
     getMachineId(),
-    hostname(),
+    ...(kdf === "machine-scrypt-v1" ? [hostname()] : []),
     platform(),
     arch(),
     username,
@@ -797,8 +799,8 @@ function deriveKeyForEncrypt(
     const key = scryptSync(envKey, salt, 32, { N: 16384, r: 8, p: 1 });
     return { key, kdf: "env-key-v1" };
   }
-  const key = scryptSync(getMachineUserSeed(), salt, 32, { N: 16384, r: 8, p: 1 });
-  return { key, kdf: "machine-scrypt-v1" };
+  const key = scryptSync(getMachineUserSeed("machine-scrypt-v2"), salt, 32, { N: 16384, r: 8, p: 1 });
+  return { key, kdf: "machine-scrypt-v2" };
 }
 
 function deriveKeyForDecrypt(
@@ -821,8 +823,8 @@ function deriveKeyForDecrypt(
     }
     return scryptSync(envKey, salt, 32, { N: 16384, r: 8, p: 1 });
   }
-  if (envelope.kdf === "machine-scrypt-v1") {
-    return scryptSync(getMachineUserSeed(), salt, 32, { N: 16384, r: 8, p: 1 });
+  if (envelope.kdf === "machine-scrypt-v1" || envelope.kdf === "machine-scrypt-v2") {
+    return scryptSync(getMachineUserSeed(envelope.kdf), salt, 32, { N: 16384, r: 8, p: 1 });
   }
   throw new Error("Unsupported encryption KDF in credential envelope.");
 }

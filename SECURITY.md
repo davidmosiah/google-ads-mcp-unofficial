@@ -21,6 +21,7 @@ Out of scope:
 ## Hardening notes
 
 - **OAuth tokens** are encrypted at rest with **AES-256-GCM** (`~/.google-ads-mcp/tokens.json`, `0600` file / `0700` dir, atomic `O_EXCL|O_NOFOLLOW` writes), never returned by tools, and never logged. Legacy plaintext token files (`0600`) are transparently migrated to encrypted format on first authenticated read; world/group-readable token files are rejected.
+- **What the default key protects.** It is derived from the machine and user account, not from a secret. It keeps tokens out of plain text, but a program running as your user, or someone who copies the file and knows your account, can derive it. Use one of the modes below if that matters to you.
 - **Stronger token-storage modes** (opt-in):
   - `GOOGLE_ADS_TOKEN_STORAGE=keychain` stores the 256-bit wrapping key in the OS Keychain (macOS Keychain / Linux Secret Service) off the filesystem.
   - `GOOGLE_ADS_TOKEN_KEY=<secret>` derives the AES-256-GCM key from an external secret manager / env var (never stored on disk).

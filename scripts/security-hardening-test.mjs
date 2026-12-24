@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { GoogleAdsCache } from "../dist/services/cache.js";
@@ -123,6 +124,33 @@ try {
     if (process.platform !== "win32") {
       assert.equal(statSync(tokenPath).mode & 0o777, 0o600, "token file must be 0600");
       assert.equal(statSync(join(home, ".google-ads-mcp")).mode & 0o777, 0o700, "token dir must be 0700");
+    }
+  });
+
+  await test("Default key survives a hostname change (tokens and local config stay readable)", async () => {
+    // macOS changes the hostname with the network, and containers get a new one on every run.
+    const tokenPath = join(home, ".google-ads-mcp", "hostname-tokens.json");
+    const cfgHome = join(home, "hostname-cfg-home");
+    mkdirSync(cfgHome, { recursive: true, mode: 0o700 });
+    const sample = { access_token: "ya29.hostname_access", refresh_token: "1//0ghostname_refresh", token_type: "Bearer" };
+    const realHostname = os.hostname;
+    const useHostname = (value) => {
+      os.hostname = () => value;
+      syncBuiltinESMExports();
+    };
+    try {
+      useHostname("laptop-at-home");
+      await new TokenStore(tokenPath, { homeDir: home, env: {} }).write(sample);
+      writeLocalConfig({ GOOGLE_ADS_DEVELOPER_TOKEN: "dev_token_hostname", GOOGLE_ADS_CLIENT_SECRET: "client_secret_hostname" }, cfgHome);
+      useHostname("dhcp-10-0-0-7.cafe.example");
+      const loaded = await new TokenStore(tokenPath, { homeDir: home, env: {} }).read();
+      assert.equal(loaded?.refresh_token, sample.refresh_token);
+      const config = readLocalConfig(cfgHome);
+      assert.equal(config.error, undefined);
+      assert.equal(config.values.GOOGLE_ADS_CLIENT_SECRET, "client_secret_hostname");
+    } finally {
+      os.hostname = realHostname;
+      syncBuiltinESMExports();
     }
   });
 

@@ -1,8 +1,27 @@
+# Changelog
+
+## 0.1.8 - 2026-12-24
+
+**Security release. Please upgrade from any earlier version.** It brings to npm the hardening merged in [#16](https://github.com/davidmosiah/google-ads-mcp-unofficial/pull/16) after the report in [#11](https://github.com/davidmosiah/google-ads-mcp-unofficial/issues/11).
+
+### Security
+
+- **Requests.** Calls to Google go only over HTTPS to `googleads.googleapis.com` and `oauth2.googleapis.com`. Other hosts, private and cloud-metadata addresses, `file://`, path traversal and redirects are refused.
+- **Stored credentials.** OAuth tokens, the developer token and the client secret are no longer written in plain text. The default key comes from the machine and user account, so it is not a secret. For stronger protection use `GOOGLE_ADS_TOKEN_STORAGE=keychain`, `GOOGLE_ADS_TOKEN_KEY` or `GOOGLE_ADS_TOKEN_STORAGE=memory`, described in `SECURITY.md`.
+- **Local files.** Token and cache paths refuse `file://`, `..`, symbolic links and credential folders such as `~/.ssh`. Read errors no longer quote the content of a file.
+- **HTTP mode.** Unknown `Host` and `Origin` headers get `403`, which blocks DNS rebinding. Compressed bodies are refused, and tool arguments stop at 10,000 elements.
+- **Dependencies.** Updated MCP SDK, Zod and transitive packages.
+
+### Before you upgrade
+
+- The first authenticated read rewrites a plain-text `tokens.json` in the new format. Version 0.1.7 can't read it, so going back means running `google-ads-mcp-server auth` again.
+- `tokens.json` must be readable only by you (`chmod 600`).
+- `GOOGLE_ADS_TOKEN_PATH` must be inside your home folder, and `GOOGLE_ADS_CACHE_PATH` inside your home or temp folder.
+- If you bind HTTP to `0.0.0.0` or `::`, list the hostnames you trust in `GOOGLE_ADS_MCP_ALLOWED_HOSTS`.
+
 ## 0.1.7 - 2026-08-29
 
 Skill layer ships in-package (`skill/SKILL.md`). Agents can use MCP tools **or** `call <tool> --json` on the same binary; mutation gates stay identical.
-
-# Changelog
 
 ## 0.1.6 - 2026-08-28
 
