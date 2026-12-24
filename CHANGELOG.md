@@ -14,10 +14,14 @@
 
 ### Before you upgrade
 
-- The first authenticated read rewrites a plain-text `tokens.json` in the new format. Version 0.1.7 can't read it, so going back means running `google-ads-mcp-server auth` again.
-- `tokens.json` must be readable only by you (`chmod 600`).
-- `GOOGLE_ADS_TOKEN_PATH` must be inside your home folder, and `GOOGLE_ADS_CACHE_PATH` inside your home or temp folder.
-- If you bind HTTP to `0.0.0.0` or `::`, list the hostnames you trust in `GOOGLE_ADS_MCP_ALLOWED_HOSTS`.
+A standard setup keeps working and needs nothing from you. `npm run test:upgrade` starts this version on files and settings left by 0.1.7 to make sure of it. Check these four cases:
+
+- **More than one client on the same computer.** The first authenticated call rewrites a plain-text `tokens.json` in the new format, which 0.1.7 can't read. Upgrade every client that shares `~/.google-ads-mcp`. Going back to 0.1.7 means running `google-ads-mcp-server auth` again.
+- **A custom `GOOGLE_ADS_TOKEN_PATH`.** It must be inside your home folder and can't be a symbolic link. In a container, mount the volume there or point `HOME` at it.
+- **HTTP mode reached by another name** (a container name, a LAN address, a proxy). List each name in `GOOGLE_ADS_MCP_ALLOWED_HOSTS`. `localhost` works without it, on any mapped port.
+- **`GOOGLE_ADS_MCP_ALLOWED_ORIGIN=*`** no longer opens the server to every site. Set the exact origin.
+
+What the server now settles by itself, with one line on stderr: a token file open to other accounts is closed to `600`, scopes other than the Google Ads one are dropped, and a cache path outside your home or temp folder turns the cache off.
 
 ## 0.1.7 - 2026-08-29
 

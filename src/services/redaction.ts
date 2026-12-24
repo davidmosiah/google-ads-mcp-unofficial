@@ -1,15 +1,18 @@
 const SENSITIVE_KEY_PATTERN = /^(access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|developer[_-]?token|authorization|password|api[_-]?key|token[_-]?key)$/i;
 
+// These run on every answer, not only on errors, so they must leave account data alone:
+// "prior authorization form" is a real keyword and "?code=SAVE10" a real landing page.
 const SECRET_VALUE_PATTERNS: RegExp[] = [
   /Bearer\s+[A-Za-z0-9._~+/=-]+/gi,
-  /(authorization["'=:\s]+(?:bearer\s+)?)[A-Za-z0-9._~+/=-]+/gi,
-  /([?&](?:token|access_token|refresh_token|client_secret|code)=)[^&\s"'<>]+/gi,
+  /(authorization["']?\s*[:=]\s*["']?(?:(?:bearer|basic)\s+)?)[A-Za-z0-9._~+/=-]+/gi,
+  /([?&](?:token|access_token|refresh_token|client_secret)=)[^&\s"'<>]+/gi,
+  /([?&]code=)4(?:\/|%2F)[^&\s"'<>]+/gi, // Google authorization codes start with "4/"
   /(access_token["'=:\s]+)[A-Za-z0-9._~+/=-]+/gi,
   /(refresh_token["'=:\s]+)[A-Za-z0-9._~+/=-]+/gi,
   /(client_secret["'=:\s]+)[A-Za-z0-9._~+/=-]+/gi,
   /(developer[-_]?token["'=:\s]+)[A-Za-z0-9._~+/=-]+/gi,
   /\bya29\.[A-Za-z0-9._~+/=-]{6,}/g,
-  /1\/\/[A-Za-z0-9._~+/=-]{6,}/g,
+  /(?<![\w/])1\/\/[A-Za-z0-9._~+/=-]{6,}/g,
   /\bGOCSPX-[A-Za-z0-9._~+/=-]{6,}/g,
   // crude email matcher (private profile data we want to redact in summaries)
   /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g

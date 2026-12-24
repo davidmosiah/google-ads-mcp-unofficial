@@ -154,6 +154,21 @@ try {
     }
   });
 
+  await test("Default key survives a CPU architecture change (Intel and Apple silicon Node on one Mac)", async () => {
+    const tokenPath = join(home, ".google-ads-mcp", "arch-tokens.json");
+    const realArch = os.arch;
+    const useArch = (value) => { os.arch = () => value; syncBuiltinESMExports(); };
+    try {
+      useArch("x64");
+      await new TokenStore(tokenPath, { homeDir: home, env: {} }).write({ access_token: "ya29.arch", refresh_token: "1//0garch" });
+      useArch("arm64");
+      assert.equal((await new TokenStore(tokenPath, { homeDir: home, env: {} }).read())?.refresh_token, "1//0garch");
+    } finally {
+      os.arch = realArch;
+      syncBuiltinESMExports();
+    }
+  });
+
   await test("TokenStore rejects tampered encrypted token envelope", async () => {
     const tokenPath = join(home, ".google-ads-mcp", "tampered-tokens.json");
     const store = new TokenStore(tokenPath, { homeDir: home });
@@ -162,17 +177,19 @@ try {
     assert.ok(parsed.ciphertext, "encrypted envelope must contain ciphertext field");
     parsed.ciphertext = Buffer.from("corrupted-ciphertext-bytes").toString("base64");
     writeFileSync(tokenPath, JSON.stringify(parsed, null, 2), { mode: 0o600 });
-    await assert.rejects(() => store.read(), /decrypt|integrity|invalid|corrupt/i);
+    await assert.rejects(() => store.read(), /decrypt.*google-ads-mcp-server auth/i, "the error must say how to recover");
   });
 
   if (process.platform !== "win32") {
-    await test("TokenStore refuses to read world/group-readable token file", async () => {
+    await test("TokenStore closes a world/group-readable token file before using it", async () => {
       const tokenPath = join(home, ".google-ads-mcp", "loose-tokens.json");
       const store = new TokenStore(tokenPath, { homeDir: home });
       await store.write({ access_token: "ya29.loose_test", refresh_token: "1//loose_test" });
       chmodSync(tokenPath, 0o644);
-      await assert.rejects(() => store.read(), /permission|0600|chmod/i);
-      chmodSync(tokenPath, 0o600);
+      assert.equal((await store.inspect(0)).secure_permissions, false, "status only reports, it does not change the file");
+      assert.equal(statSync(tokenPath).mode & 0o777, 0o644);
+      assert.equal((await store.read())?.refresh_token, "1//loose_test");
+      assert.equal(statSync(tokenPath).mode & 0o777, 0o600, "the file must be closed to other accounts");
     });
   }
 
@@ -619,7 +636,15 @@ try {
         assert.throws(() => getConfig(), /redirect/i, `Expected getConfig to reject redirectUri=${uri}`);
       });
     }
-    for (const goodUri of ["http://127.0.0.1:3000/callback", "http://localhost:8080/cb", "https://app.example.com/oauth/callback"]) {
+    for (const goodUri of [
+      "http://127.0.0.1:3000/callback",
+      "http://localhost:8080/cb",
+      "https://app.example.com/oauth/callback",
+      // Google's "Desktop" clients ship with http://localhost; people paste the redirected URL back.
+      "http://localhost",
+      "http://127.0.0.1",
+      "https://localhost:3000/callback"
+    ]) {
       withEnv({
         HOME: home,
         GOOGLE_ADS_DEVELOPER_TOKEN: "dev",
@@ -780,6 +805,11 @@ try {
     assert.equal(isAllowedHttpHostHeader("0.0.0.0:3000", policy), false, "wildcard bind address must not be treated as a trusted Host");
     assert.equal(isAllowedHttpHostHeader("evil.attacker.test:3000", policy), false, "untrusted host must be rejected even if '*' was passed");
     assert.equal(isAllowedHttpHostHeader("10.0.0.5:9999", policy), false, "mismatched port must be rejected");
+    // docker -p 8080:3000 and ssh -L: a loopback name can't be forged by DNS rebinding, so its port is free.
+    assert.equal(isAllowedHttpHostHeader("localhost:8080", policy), true, "mapped port on a loopback name must work");
+    assert.equal(isAllowedHttpHostHeader("127.0.0.1:8080", { bindHost: "127.0.0.1", port: 3000 }), true);
+    assert.equal(isAllowedHttpHostHeader("localhost.evil.test:3000", policy), false);
+    assert.equal(isAllowedHttpOriginHeader("http://localhost:8080", { bindHost: "127.0.0.1", port: 3000 }), false, "browsers still need the exact origin");
 
     const ipv6Policy = { bindHost: "::", port: 3000 };
     assert.equal(isAllowedHttpHostHeader("[::1]:3000", ipv6Policy), true);

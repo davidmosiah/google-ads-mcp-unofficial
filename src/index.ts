@@ -10,6 +10,8 @@ import { redactErrorMessage } from "./services/redaction.js";
 import {
   isAllowedHttpHostHeader,
   isAllowedHttpOriginHeader,
+  isLoopbackHost,
+  isWildcardBindHost,
   parseAllowedHttpHosts,
   type HttpOriginHostPolicy
 } from "./services/security.js";
@@ -44,12 +46,20 @@ async function runHttp(): Promise<void> {
   // BEFORE body parsing or tool dispatch.
   app.use((req, res, next) => {
     if (!isAllowedHttpHostHeader(req.headers.host, policy)) {
-      res.status(403).json({ jsonrpc: "2.0", error: { code: -32000, message: "Forbidden: untrusted Host header" }, id: null });
+      res.status(403).json({
+        jsonrpc: "2.0",
+        error: { code: -32000, message: "Forbidden: untrusted Host header. If you trust this name, add it to GOOGLE_ADS_MCP_ALLOWED_HOSTS on the server." },
+        id: null
+      });
       return;
     }
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : undefined;
     if (!isAllowedHttpOriginHeader(origin, policy)) {
-      res.status(403).json({ jsonrpc: "2.0", error: { code: -32000, message: "Forbidden: untrusted Origin header" }, id: null });
+      res.status(403).json({
+        jsonrpc: "2.0",
+        error: { code: -32000, message: "Forbidden: untrusted Origin header. If you trust this site, set it in GOOGLE_ADS_MCP_ALLOWED_ORIGIN on the server." },
+        id: null
+      });
       return;
     }
     next();
@@ -95,6 +105,12 @@ async function runHttp(): Promise<void> {
 
   app.listen(port, host, () => {
     console.error(`${SERVER_NAME} HTTP transport listening on http://${host}:${port}/mcp`);
+    if (!isLoopbackHost(host) && !policy.allowedHosts && !policy.allowedOrigin) {
+      console.error(
+        `${SERVER_NAME} accepts requests addressed to ${isWildcardBindHost(host) ? "localhost" : host} only. ` +
+        "To reach it by another name (a container, a proxy), list that name in GOOGLE_ADS_MCP_ALLOWED_HOSTS."
+      );
+    }
   });
 }
 
