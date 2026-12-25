@@ -7,6 +7,7 @@ import {
   enforcePrivateDirPermissions,
   formatFileMode,
   isEncryptedEnvelope,
+  noticeOnce,
   parseTokenStorageMode,
   readFileStrict,
   resolveSafeLocalPath,
@@ -147,8 +148,13 @@ export class TokenStore {
       throw new Error("Token file does not contain a valid OAuth token set.");
     }
 
-    // Transparently migrate legacy plaintext tokens.json to AES-256-GCM at rest.
-    await this.write(parsed);
+    // Move a plain-text tokens.json (0.1.7 and older) to AES-256-GCM. A read-only folder or
+    // a full disk must not stop a token that still works, so a failed rewrite is only a notice.
+    try {
+      await this.write(parsed);
+    } catch {
+      noticeOnce("The existing token file could not be encrypted, so it stays as it was. Check that its folder is writable.");
+    }
     return parsed;
   }
 

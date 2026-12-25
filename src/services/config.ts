@@ -5,6 +5,8 @@ import { DEFAULT_CACHE_TTL_SECONDS } from "./cache.js";
 import type { GoogleAdsConfig, PrivacyMode } from "../types.js";
 import { loadConfigSources } from "./local-config.js";
 import {
+  ALLOWED_OAUTH_SCOPES,
+  noticeOnce,
   parseTokenStorageMode,
   resolveSafeLocalPath,
   validateOAuthScopes,
@@ -24,15 +26,19 @@ export function getConfig(): GoogleAdsConfig {
   const clientId = value("GOOGLE_ADS_CLIENT_ID");
   const clientSecret = value("GOOGLE_ADS_CLIENT_SECRET");
   const rawRedirectUri = value("GOOGLE_ADS_REDIRECT_URI") ?? "http://127.0.0.1:3000/callback";
-  const loginCustomerId = sanitizeCustomerId(value("GOOGLE_ADS_LOGIN_CUSTOMER_ID"));
+  const rawLoginCustomerId = value("GOOGLE_ADS_LOGIN_CUSTOMER_ID");
+  const loginCustomerId = sanitizeCustomerId(rawLoginCustomerId);
+  if (rawLoginCustomerId && !loginCustomerId) {
+    noticeOnce("GOOGLE_ADS_LOGIN_CUSTOMER_ID is not a customer id such as 123-456-7890, so it is not being sent.");
+  }
   const tokenStorageMode = parseTokenStorageMode(value("GOOGLE_ADS_TOKEN_STORAGE"));
   const tokenEncryptionKey = env("GOOGLE_ADS_TOKEN_KEY");
   const rawTokenPath = value("GOOGLE_ADS_TOKEN_PATH") ?? join(homeDir, ".google-ads-mcp", "tokens.json");
   const rawCachePath = value("GOOGLE_ADS_CACHE_PATH") ?? join(homeDir, ".google-ads-mcp", "cache.sqlite");
-  const rawScopes = (value("GOOGLE_ADS_SCOPES")?.split(/[ ,]+/).filter(Boolean)) ?? DEFAULT_SCOPES;
+  const scopes = configuredScopes(value("GOOGLE_ADS_SCOPES"));
   const privacyMode = parsePrivacyMode(value("GOOGLE_ADS_PRIVACY_MODE"));
   const allowMutations = parseBool(value("GOOGLE_ADS_ALLOW_MUTATIONS"), false);
-  const cacheEnabled = parseBool(value("GOOGLE_ADS_CACHE"), false);
+  const cacheRequested = parseBool(value("GOOGLE_ADS_CACHE"), false);
   const cacheTtlSeconds = parseTtlSeconds(value("GOOGLE_ADS_CACHE_TTL_SECONDS"));
 
   const missing = [
@@ -49,13 +55,12 @@ export function getConfig(): GoogleAdsConfig {
   }
 
   const redirectUri = validateRedirectUri(rawRedirectUri);
-  const scopes = validateOAuthScopes(rawScopes);
   const tokenPath = tokenStorageMode === "memory"
     ? rawTokenPath
     : resolveSafeLocalPath(rawTokenPath, { homeDir, label: "GOOGLE_ADS_TOKEN_PATH" });
-  const cachePath = cacheEnabled || Boolean(value("GOOGLE_ADS_CACHE_PATH"))
-    ? resolveSafeLocalPath(rawCachePath, { homeDir, label: "GOOGLE_ADS_CACHE_PATH", allowTmpDir: true })
-    : rawCachePath;
+  const safeCachePath = cacheRequested ? usableCachePath(rawCachePath, homeDir) : undefined;
+  const cacheEnabled = safeCachePath !== undefined;
+  const cachePath = safeCachePath ?? rawCachePath;
 
   return {
     developerToken: developerToken!,
@@ -87,15 +92,42 @@ function parsePrivacyMode(value: string | undefined): PrivacyMode {
   return "structured";
 }
 
+/**
+ * This connector only ever asks for the Google Ads scope. Others in an old setting
+ * (openid, email, the retired AdWords alias) are dropped instead of stopping the server.
+ */
+function configuredScopes(value: string | undefined): string[] {
+  const requested = value?.split(/[\s,]+/).filter(Boolean) ?? [];
+  const allowed = requested.filter((scope) => ALLOWED_OAUTH_SCOPES.has(scope));
+  if (allowed.length < requested.length) {
+    noticeOnce("GOOGLE_ADS_SCOPES has scopes this connector does not use. Only the Google Ads scope is requested.");
+  }
+  return validateOAuthScopes(allowed.length > 0 ? allowed : DEFAULT_SCOPES);
+}
+
+/** The cache is optional: a path that is no longer accepted turns it off, it does not stop the server. */
+function usableCachePath(rawPath: string, homeDir: string): string | undefined {
+  try {
+    return resolveSafeLocalPath(rawPath, { homeDir, label: "GOOGLE_ADS_CACHE_PATH", allowTmpDir: true });
+  } catch (error) {
+    noticeOnce(`Running without the cache. ${(error as Error).message}`);
+    return undefined;
+  }
+}
+
 function parseBool(value: string | undefined, fallback: boolean): boolean {
   if (!value) return fallback;
   return ["1", "true", "yes", "on", "sqlite"].includes(value.toLowerCase());
 }
 
-/** Strip dashes / spaces from a customer id ("123-456-7890" → "1234567890"), rejecting non-ID junk. */
+/**
+ * Returns the digits of a customer id, or undefined for anything else. Accepts the forms 0.1.7
+ * took: "1234567890", "123-456-7890", the API's "customers/1234567890", and a value that kept
+ * its quotes in an env file.
+ */
 export function sanitizeCustomerId(value: string | undefined): string | undefined {
   if (!value) return undefined;
-  const trimmed = value.trim();
+  const trimmed = value.trim().replace(/^(["'])(.*)\1$/, "$2").trim().replace(/^customers\//, "");
   if (!/^[\d\s-]{7,20}$/.test(trimmed)) return undefined;
   const digits = trimmed.replace(/[^\d]/g, "");
   return /^\d{7,15}$/.test(digits) ? digits : undefined;

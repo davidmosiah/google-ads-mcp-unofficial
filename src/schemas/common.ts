@@ -10,9 +10,9 @@ export const PrivacyModeSchema = PrivacyModeValueSchema.optional()
 
 /** Google Ads customer id (10 digits, dashes allowed and stripped). */
 export const CustomerIdSchema = z.string().trim()
-  .regex(/^[\d\s-]{7,20}$/, "Google Ads customer id must contain 7-15 digits (optional dashes).")
+  .regex(/^(?:customers\/)?[\d\s-]{7,20}$/, "Google Ads customer id must contain 7-15 digits (optional dashes).")
   .refine((value) => /^\d{7,15}$/.test(value.replace(/[^\d]/g, "")), "Google Ads customer id must contain 7-15 digits.")
-  .describe("Google Ads customer id (10 digits). Dashes optional, e.g. '1234567890' or '123-456-7890'.");
+  .describe("Google Ads customer id (10 digits). Dashes optional, e.g. '1234567890' or '123-456-7890'. The resource name 'customers/1234567890' works too.");
 
 /** Numeric Google Ads entity id (campaign, ad group, criterion, budget). */
 export const NumericIdSchema = z.string().trim()

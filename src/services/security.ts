@@ -34,7 +34,7 @@ export type TokenStorageMode = "encrypted-file" | "keychain" | "memory";
 export interface EncryptedEnvelopeV1 {
   format: "google-ads-mcp-token-enc-v1" | "google-ads-mcp-secret-enc-v1";
   alg: "aes-256-gcm";
-  kdf: "env-key-v1" | "keychain-v1" | "machine-scrypt-v1";
+  kdf: "env-key-v1" | "keychain-v1" | "machine-scrypt-v1" | "machine-scrypt-v2";
   salt: string;
   iv: string;
   tag: string;
@@ -85,6 +85,15 @@ const SENSITIVE_HOME_RELATIVE_PREFIXES = [
 
 const LOOPBACK_HOSTS = new Set<string>(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const WILDCARD_BIND_HOSTS = new Set<string>(["0.0.0.0", "::", "[::]"]);
+
+const shownNotices = new Set<string>();
+
+/** Tells the operator once, on stderr, about a setting or file that was adjusted. Never pass a secret here. */
+export function noticeOnce(message: string): void {
+  if (shownNotices.has(message)) return;
+  shownNotices.add(message);
+  console.error(`[google-ads-mcp] ${message}`);
+}
 
 // ── Outbound URL, SSRF, Redirect URI, Scope, and Entity ID Validation ────────
 
@@ -235,14 +244,15 @@ export function validateRedirectUri(rawUri: string): string {
   if (url.hash) {
     throw new Error("Invalid GOOGLE_ADS_REDIRECT_URI: URL fragments are not allowed.");
   }
-  if (url.protocol === "http:") {
-    const portNum = Number(url.port);
-    if (!isLoopbackHost(url.hostname) || !url.port || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      throw new Error(
-        "Invalid GOOGLE_ADS_REDIRECT_URI: http:// redirect URIs are only permitted for loopback callbacks with an explicit port (e.g. http://127.0.0.1:3000/callback)."
-      );
-    }
+  // Loopback is always fine, with or without a port. Google's "Desktop" clients ship with
+  // http://localhost, which people use by pasting the redirected URL back into the agent.
+  if ((url.protocol === "http:" || url.protocol === "https:") && isLoopbackHost(url.hostname)) {
     return trimmed;
+  }
+  if (url.protocol === "http:") {
+    throw new Error(
+      "Invalid GOOGLE_ADS_REDIRECT_URI: http:// redirect URIs are only permitted for loopback callbacks (e.g. http://127.0.0.1:3000/callback)."
+    );
   }
   if (url.protocol === "https:") {
     const unbracketed = url.hostname.replace(/^\[(.*)\]$/, "$1");
@@ -408,8 +418,8 @@ export function resolveSafeLocalPath(rawPath: string, options: SafePathOptions =
   if (!matched) {
     throw new Error(
       options.allowTmpDir === true
-        ? `Refusing ${label} outside allowed user home or temp directory.`
-        : `Refusing ${label} outside allowed user home directory.`
+        ? `Refusing ${label} outside allowed user home or temp directory. Move it inside your home folder.`
+        : `Refusing ${label} outside allowed user home directory. Move the file inside your home folder; in a container, mount the volume there or point HOME at it.`
     );
   }
 
@@ -534,14 +544,24 @@ export async function readFileStrict(
     if (st.size > maxBytes) {
       throw new Error(`Refusing oversized ${label} (exceeds ${maxBytes} bytes).`);
     }
-    const securePermissions = isSecureFileMode(st.mode);
+    let mode = st.mode;
+    if (options.requirePrivatePermissions && !isSecureFileMode(mode)) {
+      // Versions up to 0.1.7 read these files as they were. Close them to other accounts
+      // instead of stopping someone whose setup worked yesterday.
+      await handle.chmod(0o600).catch(() => undefined);
+      mode = (await handle.stat()).mode;
+      if (isSecureFileMode(mode)) {
+        noticeOnce(`The ${label} was open to other accounts on this computer (${formatFileMode(st.mode)}). Its permissions are now 600.`);
+      }
+    }
+    const securePermissions = isSecureFileMode(mode);
     if (options.requirePrivatePermissions && !securePermissions) {
       throw new Error(
-        `Refusing to read ${label} with insecure permissions (${formatFileMode(st.mode)}). Restrict permissions with: chmod 600 ${safePath}`
+        `Refusing to read ${label} with insecure permissions (${formatFileMode(mode)}). Restrict permissions with: chmod 600 ${safePath}`
       );
     }
     const text = await handle.readFile("utf8");
-    return { path: safePath, text, mode: st.mode, securePermissions };
+    return { path: safePath, text, mode, securePermissions };
   } finally {
     await handle.close().catch(() => undefined);
   }
@@ -663,7 +683,10 @@ function getMachineId(): string {
   return cachedMachineId;
 }
 
-function getMachineUserSeed(): string {
+// Hostname and CPU architecture are not stable: macOS renames itself with the network,
+// containers get a new name on every run, and an Intel and an Apple silicon Node can share
+// one Mac. Only v1 envelopes, never released on npm, still use them.
+function getMachineUserSeed(kdf: "machine-scrypt-v1" | "machine-scrypt-v2"): string {
   let username = "";
   let uid = "";
   let osHome = "";
@@ -676,11 +699,11 @@ function getMachineUserSeed(): string {
     osHome = homedir();
   }
   return [
-    "google-ads-mcp-machine-key-v1",
+    kdf === "machine-scrypt-v1" ? "google-ads-mcp-machine-key-v1" : "google-ads-mcp-machine-key-v2",
     getMachineId(),
-    hostname(),
+    ...(kdf === "machine-scrypt-v1" ? [hostname()] : []),
     platform(),
-    arch(),
+    ...(kdf === "machine-scrypt-v1" ? [arch()] : []),
     username,
     uid,
     osHome
@@ -797,8 +820,8 @@ function deriveKeyForEncrypt(
     const key = scryptSync(envKey, salt, 32, { N: 16384, r: 8, p: 1 });
     return { key, kdf: "env-key-v1" };
   }
-  const key = scryptSync(getMachineUserSeed(), salt, 32, { N: 16384, r: 8, p: 1 });
-  return { key, kdf: "machine-scrypt-v1" };
+  const key = scryptSync(getMachineUserSeed("machine-scrypt-v2"), salt, 32, { N: 16384, r: 8, p: 1 });
+  return { key, kdf: "machine-scrypt-v2" };
 }
 
 function deriveKeyForDecrypt(
@@ -821,8 +844,8 @@ function deriveKeyForDecrypt(
     }
     return scryptSync(envKey, salt, 32, { N: 16384, r: 8, p: 1 });
   }
-  if (envelope.kdf === "machine-scrypt-v1") {
-    return scryptSync(getMachineUserSeed(), salt, 32, { N: 16384, r: 8, p: 1 });
+  if (envelope.kdf === "machine-scrypt-v1" || envelope.kdf === "machine-scrypt-v2") {
+    return scryptSync(getMachineUserSeed(envelope.kdf), salt, 32, { N: 16384, r: 8, p: 1 });
   }
   throw new Error("Unsupported encryption KDF in credential envelope.");
 }
@@ -893,7 +916,10 @@ export function decryptSecretPayload(
     if (error instanceof Error && /GOOGLE_ADS_TOKEN_KEY|keychain/i.test(error.message)) {
       throw error;
     }
-    throw new Error("Failed to decrypt stored credentials (integrity check failed or wrong encryption key).");
+    throw new Error(
+      "Failed to decrypt stored credentials (integrity check failed or wrong encryption key). " +
+      `Run \`google-ads-mcp-server ${envelope.format === "google-ads-mcp-secret-enc-v1" ? "setup" : "auth"}\` to create them again.`
+    );
   } finally {
     key.fill(0);
   }
@@ -1012,12 +1038,15 @@ export function isAllowedHttpHostHeader(hostHeader: string | undefined, policy: 
     return true;
   }
 
-  if (incoming.port !== undefined && incoming.port !== String(policy.port)) {
-    return false;
-  }
-
+  // DNS rebinding can't forge a loopback name, so its port doesn't matter here. It differs
+  // from ours whenever a port is mapped or forwarded (docker -p 8080:3000, ssh -L).
+  // Browsers are still held to an exact Origin below.
   if (isLoopbackHost(policy.bindHost) || isWildcardBindHost(policy.bindHost)) {
     return isLoopbackHost(incoming.host);
+  }
+
+  if (incoming.port !== undefined && incoming.port !== String(policy.port)) {
+    return false;
   }
 
   const normalizedBind = parseHttpHostAndPort(policy.bindHost)?.host;
