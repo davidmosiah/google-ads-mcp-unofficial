@@ -1114,7 +1114,7 @@ function renderDailyReport(input: {
  * Build a GAQL DATE_RANGE clause covering the last `days` days.
  *
  * Google Ads accepts a handful of pre-baked ranges (LAST_7_DAYS, LAST_30_DAYS,
- * LAST_90_DAYS, YESTERDAY, etc.) — use those when they match exactly. Otherwise
+ * YESTERDAY, etc.) — use those when they match exactly. Otherwise
  * fall back to a `BETWEEN '<start>' AND '<end>'` form where both bounds are
  * UTC dates (YYYY-MM-DD). End date = yesterday (Google Ads typically lags
  * "today" by hours; yesterday gives finalized numbers).
@@ -1122,7 +1122,6 @@ function renderDailyReport(input: {
 export function buildDateRangeClause(days: number, todayMs: number = Date.now()): string {
   if (days === 7) return "segments.date DURING LAST_7_DAYS";
   if (days === 30) return "segments.date DURING LAST_30_DAYS";
-  if (days === 90) return "segments.date DURING LAST_90_DAYS";
   if (days === 14) return "segments.date DURING LAST_14_DAYS";
   if (days === 1) return "segments.date DURING YESTERDAY";
   const today = new Date(todayMs);

@@ -1,7 +1,7 @@
 // Quick-wins helper + schema tests — no live API.
 //
 // Coverage:
-//   1. buildDateRangeClause maps 7/14/30/90/1 → DURING LAST_*; others → BETWEEN
+//   1. buildDateRangeClause maps 7/14/30/1 → DURING LAST_*; others → BETWEEN
 //   2. buildQuickWinCandidate maps a GAQL row into the candidate shape with the
 //      correct recommended_bid_micros math (current bid + 25% capped at 2x)
 //   3. QuickWinsInputSchema enforces customer_id, min_ctr range, max_avg_cpc_micros >= 0
@@ -15,7 +15,6 @@ import { QuickWinsInputSchema } from '../dist/schemas/common.js';
 assert.equal(buildDateRangeClause(7), 'segments.date DURING LAST_7_DAYS');
 assert.equal(buildDateRangeClause(14), 'segments.date DURING LAST_14_DAYS');
 assert.equal(buildDateRangeClause(30), 'segments.date DURING LAST_30_DAYS');
-assert.equal(buildDateRangeClause(90), 'segments.date DURING LAST_90_DAYS');
 assert.equal(buildDateRangeClause(1), 'segments.date DURING YESTERDAY');
 
 // Non-standard lookback → BETWEEN clause (45 days ending yesterday, fixed clock).
@@ -26,6 +25,9 @@ assert.match(clause, /^segments\.date BETWEEN '\d{4}-\d{2}-\d{2}' AND '\d{4}-\d{
 // End = 2026-05-22 (yesterday); start = 2026-05-22 - 44 days = 2026-04-08
 assert.ok(clause.includes("'2026-05-22'"), `expected end 2026-05-22, got: ${clause}`);
 assert.ok(clause.includes("'2026-04-08'"), `expected start 2026-04-08, got: ${clause}`);
+
+// 90 days has no DURING literal, so it must use BETWEEN. 2026-05-22 - 89 days = 2026-02-22
+assert.equal(buildDateRangeClause(90, fixedMs), "segments.date BETWEEN '2026-02-22' AND '2026-05-22'");
 
 // Case 2: buildQuickWinCandidate math
 const row = {
